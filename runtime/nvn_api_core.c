@@ -494,7 +494,7 @@ NVN_API(nvnBufferFlushMappedRange) {
 // A sync is a fence value: fenced = 1 after QueueFenceSync (the newest submit), 3 after WindowAcquireTexture (fence 0).
 // NVNboolean nvnSyncInitialize(NVNsync *s, NVNdevice *d)
 NVN_API(nvnSyncInitialize) {
-    *(sync_t *)arg_p(c, 0) = (sync_t){SYNC_MAGIC, 0, 0};
+    *(sync_t *)arg_p(c, 0) = (sync_t){SYNC_MAGIC, 0, 0, 0};
     ret_x(c, 1);
 }
 // void nvnSyncFinalize(NVNsync *s)
@@ -503,6 +503,7 @@ NVN_API(nvnSyncFinalize) { ((sync_t *)arg_p(c, 0))->magic = 0; }
 // the queue so far has completed"
 NVN_API(nvnQueueFenceSync) {
     sync_t *s = arg_p(c, 1);
+    s->wait_until_ns = 0;
     s->fenced = 1;
     s->fence = nvn_fence_last();
 }
@@ -517,6 +518,22 @@ NVN_API(nvnSyncWait) {
     const sync_t *s = arg_p(c, 0);
     uint64_t timeout = arg_x(c, 1);
     if (!s->fenced) { ret_x(c, NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED); return; }
+    if (s->fenced == 3 && s->wait_until_ns) {
+        uint64_t now = kern_now_ns();
+        if (now >= s->wait_until_ns) { ret_x(c, NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED); return; }
+        if (timeout == 0) { ret_x(c, NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED); return; }
+        uint64_t limit = (timeout > UINT64_MAX - now) ? UINT64_MAX : now + timeout;
+        uint64_t target = s->wait_until_ns < limit ? s->wait_until_ns : limit;
+        {
+            NVN_BLOCKING();
+            uint64_t p0 = perf_begin();
+            nvn_sleep_until(target);
+            perf_end(PERF_PACE, p0);
+        }
+        ret_x(c, kern_now_ns() >= s->wait_until_ns ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED
+                                                   : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+        return;
+    }
     const GfxBackend *b = gfx_backend();
     if (b->fence_done() >= s->fence) { b->cpu_synced(s->fence); ret_x(c, NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED); return; }
     int ok;
@@ -554,6 +571,7 @@ NVN_API(nvnSyncInitializeFromNvRmSyncNVX) {
     uint32_t magic = 0;
     memcpy(&magic, rm + 0x3c, 4);
     memset(s, 0, sizeof *s);
+    memset(s, 0, sizeof *s);
     s->magic = SYNC_MAGIC;
     if (magic == SYNC_MAGIC) {
         memcpy(&s->fence, rm + 0x30, 8);
@@ -582,13 +600,16 @@ NVN_API(nvnEventInitialize) {
 // void nvnEventFinalize(NVNevent *e)
 NVN_API(nvnEventFinalize) { ((ev_t *)arg_p(c, 0))->magic = 0; }
 // uint32_t nvnEventGetValue(const NVNevent *e)
-NVN_API(nvnEventGetValue) { ret_x(c, *((const ev_t *)arg_p(c, 0))->val); }
+NVN_API(nvnEventGetValue) { ret_x(c, __atomic_load_n(((const ev_t *)arg_p(c, 0))->val, __ATOMIC_ACQUIRE)); }
 // void nvnEventSignal(NVNevent *e, NVNeventSignalMode mode, uint32_t value)
 NVN_API(nvnEventSignal) {
     const ev_t *e = arg_p(c, 0);
     uint32_t v = (uint32_t)arg_x(c, 2);
-    if ((uint32_t)arg_x(c, 1) == NVN_EVENT_SIGNAL_MODE_ADD) *e->val += v;
-    else *e->val = v;
+    if ((uint32_t)arg_x(c, 1) == NVN_EVENT_SIGNAL_MODE_ADD)
+        __atomic_fetch_add(e->val, v, __ATOMIC_RELEASE);
+    else
+        __atomic_store_n(e->val, v, __ATOMIC_RELEASE);
+    nvn_event_wake();
 }
 
 // ---------- Queue

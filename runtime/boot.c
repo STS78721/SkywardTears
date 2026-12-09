@@ -14,10 +14,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "amiibo.h"
 #include "cfg.h"
+#include "cheats.h"
 #include "fs.h"
 #include "gfx.h"
 #include "kernel.h"
+#include "mods.h"
 #include "nvn_api.h"
 #include "ov.h"
 #include "platform/platform.h"
@@ -353,6 +356,7 @@ void rt_frame_presented(const tex_t *t, const int crop[4], uint64_t n) {
     fflush(stdout);
     fflush(stderr);
     fs_save_flush();
+    playtime_save();
     vk_pipeline_save();   // no-op without the Vulkan back end
     prof_write();
     fflush(stderr);
@@ -391,7 +395,10 @@ void rt_boot(void) {
     // Shaders and pipelines recorded in earlier runs are made ready while the modules load; the guest waits for them.
     PlatThread *warm = plat_thread_new(prewarm_main, NULL, "prewarm");
     ldr_load(rt_config()->exefs);
+    amiibo_init();
     rt_patches_init();
+    mods_exefs_switch();
+    cheats_init();
     frame_step_init();
     res_init();
     cb_addr[0] = hostfn_register("<rtld loader_ready>", cb_loader_ready);

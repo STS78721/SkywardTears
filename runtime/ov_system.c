@@ -19,6 +19,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "amiibo.h"
 #include "aoc_romfs.h"
 #include "cfg.h"
 #include "dispatch.h"
@@ -344,26 +345,87 @@ static void ov_report_save(Cpu *c) {   // Result PlayReport::Save() and Save(con
 }
 static void ov_result_ok(Cpu *c) { ret_x(c, 0); }   // RequestImmediateTransmission, AddInternetConnectionStatus
 
-// nn::nfp: no NFC reader
+// nn::nfp: NFC reader & amiibo support
 static volatile int32_t nfp_state;
 static void ov_nfp_initialize(Cpu *c) { plat_xchg32(&nfp_state, 1); ret_x(c, 0); }
-static void ov_nfp_finalize(Cpu *c) { plat_xchg32(&nfp_state, 0); ret_x(c, 0); }
+static void ov_nfp_finalize(Cpu *c) {
+    plat_xchg32(&nfp_state, 0);
+    amiibo_stop_detection();
+    amiibo_unmount();
+    ret_x(c, 0);
+}
 static void ov_nfp_state(Cpu *c) { ret_x(c, (uint64_t)nfp_state); }
 // Result ListDevices(DeviceHandle *out, int *count, int max)
 static void ov_nfp_list(Cpu *c) {
+    void *out = arg_p(c, 0);
     int32_t *count = arg_p(c, 1);
-    if (count) *count = 0;
-    ret_x(c, NFP_R_DEVICE_NOT_FOUND);
+    int32_t max = (int32_t)arg_x(c, 2);
+    if (!amiibo_is_device_present()) {
+        if (count) *count = 0;
+        ret_x(c, NFP_R_DEVICE_NOT_FOUND);
+        return;
+    }
+    if (out && max > 0) {
+        static const uint8_t dev[8] = { 1, 0, 0, 0, 0, 0, 0, 0 };
+        memcpy(out, dev, sizeof dev);
+    }
+    if (count) *count = 1;
+    ret_x(c, 0);
 }
 // Result AttachAvailabilityChangeEvent(os::SystemEventType *event)
 static void ov_nfp_availability(Cpu *c) {
     uint64_t ev = arg_x(c, 0);
     if (!ev) rt_fatal("nn::nfp::AttachAvailabilityChangeEvent: null event");
     kern_bind_system_event(c, ev, 0);
+    kern_signal_system_event(ev);
     ret_x(c, 0);
 }
-static void ov_nfp_no_device(Cpu *c) { ret_x(c, NFP_R_DEVICE_NOT_FOUND); }
-static void ov_nfp_device_state(Cpu *c) { ret_x(c, 0); }   // DeviceState GetDeviceState(const DeviceHandle &): none
+static void ov_nfp_device_state(Cpu *c) { (void)c; ret_x(c, (uint64_t)amiibo_get_device_state()); }
+static void ov_nfp_mount(Cpu *c) {
+    (void)c;
+    if (!amiibo_has_tag()) { ret_x(c, NFP_R_DEVICE_NOT_FOUND); return; }
+    amiibo_mount();
+    ret_x(c, 0);
+}
+static void ov_nfp_unmount(Cpu *c) { (void)c; amiibo_unmount(); ret_x(c, 0); }
+static void ov_nfp_get_npad_id(Cpu *c) {
+    uint32_t *npad = arg_p(c, 0);
+    if (npad) *npad = 0;
+    ret_x(c, 0);
+}
+static void ov_nfp_attach_activate(Cpu *c) {
+    uint64_t ev = arg_x(c, 0);
+    if (ev) {
+        kern_bind_system_event(c, ev, 0);
+        if (amiibo_has_tag()) kern_signal_system_event(ev);
+    }
+    ret_x(c, 0);
+}
+static void ov_nfp_attach_deactivate(Cpu *c) {
+    uint64_t ev = arg_x(c, 0);
+    if (ev) kern_bind_system_event(c, ev, 0);
+    ret_x(c, 0);
+}
+static void ov_nfp_start_detection(Cpu *c) { (void)c; amiibo_start_detection(); ret_x(c, 0); }
+static void ov_nfp_stop_detection(Cpu *c) { (void)c; amiibo_stop_detection(); ret_x(c, 0); }
+static void ov_nfp_get_tag_info(Cpu *c) {
+    void *out = arg_p(c, 0);
+    if (!amiibo_has_tag() && !amiibo_is_mounted()) { ret_x(c, NFP_R_DEVICE_NOT_FOUND); return; }
+    if (out) amiibo_get_tag_info(out);
+    ret_x(c, 0);
+}
+static void ov_nfp_get_model_info(Cpu *c) {
+    void *out = arg_p(c, 0);
+    if (!amiibo_is_mounted() && !amiibo_has_tag()) { ret_x(c, NFP_R_DEVICE_NOT_FOUND); return; }
+    if (out) amiibo_get_model_info(out);
+    ret_x(c, 0);
+}
+static void ov_nfp_get_common_info(Cpu *c) {
+    void *out = arg_p(c, 0);
+    if (!amiibo_is_mounted() && !amiibo_has_tag()) { ret_x(c, NFP_R_DEVICE_NOT_FOUND); return; }
+    if (out) amiibo_get_common_info(out);
+    ret_x(c, 0);
+}
 
 // void err::ShowError(Result): the game's error dialog, logged
 static void ov_show_error(Cpu *c) {
@@ -1188,6 +1250,24 @@ static void ov_sock_eventfd_rw(Cpu *c) {
 // ignores anything above 2. The host is a docked console with the most to give, so the highest value. Unverified
 // against hardware: what the three levels mean is not known.
 static void ov_graphics_scale(Cpu *c) {
+    if (game_profile_has(GAME_QUIRK_SCALE_RES_TIER)) {
+        if (ov_handheld()) {
+            ret_x(c, 2);
+            return;
+        }
+        // Keep Switch 2 TotK docked at Tier 0 so DisplayConfig allows up to 3840x2160 (4K) output canvas;
+        // exact canvas resolution (1080p/1440p/4K) and live 3D scene scale are driven by resolution.c hooks.
+        static int logged_tier = -1;
+        if (logged_tier != 0) {
+            logged_tier = 0;
+            uint32_t ow = 0, oh = 0;
+            res_totkns2_output_size(&ow, &oh);
+            rt_log("oe: GetCurrentGraphicsScale -> 0 (Switch 2 Docked 4K ceiling; canvas %ux%u, NS2_RESOLUTION=%s)",
+                   ow, oh, cfg_value("NS2_RESOLUTION"));
+        }
+        ret_x(c, 0);
+        return;
+    }
     if (game_profile_has(GAME_QUIRK_GRAPHICS_SCALE_ZERO)) {
         if (!ov_handheld()) {
             ret_x(c, 0);
@@ -1264,14 +1344,14 @@ HOST_OVERRIDE("_ZN2nn3nfp8GetStateEv", ov_nfp_state);
 HOST_OVERRIDE("_ZN2nn3nfp11ListDevicesEPNS0_12DeviceHandleEPii", ov_nfp_list);
 HOST_OVERRIDE("_ZN2nn3nfp29AttachAvailabilityChangeEventEPNS_2os15SystemEventTypeE", ov_nfp_availability);
 HOST_OVERRIDE("_ZN2nn3nfp14GetDeviceStateERKNS0_12DeviceHandleE", ov_nfp_device_state);
-HOST_OVERRIDE("_ZN2nn3nfp5MountERKNS0_12DeviceHandleENS0_9ModelTypeENS0_11MountTargetE", ov_nfp_no_device);
-HOST_OVERRIDE("_ZN2nn3nfp9GetNpadIdEPjRKNS0_12DeviceHandleE", ov_nfp_no_device);
-HOST_OVERRIDE("_ZN2nn3nfp19AttachActivateEventEPNS_2os15SystemEventTypeERKNS0_12DeviceHandleE", ov_nfp_no_device);
-HOST_OVERRIDE("_ZN2nn3nfp21AttachDeactivateEventEPNS_2os15SystemEventTypeERKNS0_12DeviceHandleE", ov_nfp_no_device);
-HOST_OVERRIDE("_ZN2nn3nfp14StartDetectionERKNS0_12DeviceHandleE", ov_nfp_no_device);
-HOST_OVERRIDE("_ZN2nn3nfp13StopDetectionERKNS0_12DeviceHandleE", ov_nfp_no_device);
-HOST_OVERRIDE("_ZN2nn3nfp10GetTagInfoEPNS0_7TagInfoERKNS0_12DeviceHandleE", ov_nfp_no_device);
-HOST_OVERRIDE("_ZN2nn3nfp12GetModelInfoEPNS0_9ModelInfoERKNS0_12DeviceHandleE", ov_nfp_no_device);
+HOST_OVERRIDE("_ZN2nn3nfp5MountERKNS0_12DeviceHandleENS0_9ModelTypeENS0_11MountTargetE", ov_nfp_mount);
+HOST_OVERRIDE("_ZN2nn3nfp9GetNpadIdEPjRKNS0_12DeviceHandleE", ov_nfp_get_npad_id);
+HOST_OVERRIDE("_ZN2nn3nfp19AttachActivateEventEPNS_2os15SystemEventTypeERKNS0_12DeviceHandleE", ov_nfp_attach_activate);
+HOST_OVERRIDE("_ZN2nn3nfp21AttachDeactivateEventEPNS_2os15SystemEventTypeERKNS0_12DeviceHandleE", ov_nfp_attach_deactivate);
+HOST_OVERRIDE("_ZN2nn3nfp14StartDetectionERKNS0_12DeviceHandleE", ov_nfp_start_detection);
+HOST_OVERRIDE("_ZN2nn3nfp13StopDetectionERKNS0_12DeviceHandleE", ov_nfp_stop_detection);
+HOST_OVERRIDE("_ZN2nn3nfp10GetTagInfoEPNS0_7TagInfoERKNS0_12DeviceHandleE", ov_nfp_get_tag_info);
+HOST_OVERRIDE("_ZN2nn3nfp12GetModelInfoEPNS0_9ModelInfoERKNS0_12DeviceHandleE", ov_nfp_get_model_info);
 HOST_OVERRIDE("_ZN2nn3err9ShowErrorENS_6ResultE", ov_show_error);
 
 HOST_OVERRIDE("nndiagStartup", ov_diag_startup);
@@ -1417,6 +1497,38 @@ HOST_OVERRIDE("_ZN2nn3ssl10InitializeEv", ov_ret_zero);
 HOST_OVERRIDE("_ZN2nn3ssl8FinalizeEv", ov_ret_zero);
 HOST_OVERRIDE("_ZN2nn3nsd24GetEnvironmentIdentifierEPNS0_21EnvironmentIdentifierE", ov_nsd_env);
 HOST_OVERRIDE("_ZN2nn3nsd9ResolveExEPNS0_4FqdnERKS1_", ov_nsd_resolve);
+
+// Offline stubs for TotK Switch 2 Edition Zelda Notes companion service (libPorterDll)
+HOST_OVERRIDE("_ZN6porter6global11Environment10initializeEPN4sead4HeapERKN2nn7account10UserHandleEiNS2_14SafeStringBaseIcEEPKNS0_11CredentialsEPKc", ov_ret_zero);
+HOST_OVERRIDE("_ZN6porter6global11Environment14createInstanceEPN4sead4HeapE", ov_ret_zero);
+HOST_OVERRIDE("_ZN6porter6global11Environment14deleteInstanceEv", ov_noop);
+HOST_OVERRIDE("_ZN6porter6global11Environment15isAuthenticatedEv", ov_ret_zero);
+HOST_OVERRIDE("_ZN6porter6global11Environment17finalizeMessagingEv", ov_noop);
+HOST_OVERRIDE("_ZN6porter6global11Environment19initializeMessagingEv", ov_ret_zero);
+HOST_OVERRIDE("_ZN6porter6global11Environment23updateVoiceMemoryConfigEv", ov_noop);
+HOST_OVERRIDE("_ZN6porter6global11Environment7connectEv", ov_ret_zero);
+HOST_OVERRIDE("_ZN6porter6global11Environment8instanceEv", ov_ret_zero);
+HOST_OVERRIDE("_ZN6porter6global8Ugcstore10GetCombineEPN4sead11IDelegate1RIRKNS0_19UgcstoreCombineDataEbEE", ov_ret_zero);
+HOST_OVERRIDE("_ZN6porter6global8Ugcstore11CreatePhotoERKN4sead6BufferINS0_17UgcstorePhotoDataEEERKN2nn4time9PosixTimeEiPb", ov_ret_zero);
+HOST_OVERRIDE("_ZN6porter6global8Ugcstore13ConsumeAmiiboEPbi", ov_ret_zero);
+HOST_OVERRIDE("_ZN6porter6global8Ugcstore13CreateCombineERKNS0_19UgcstoreCombineDataE", ov_ret_zero);
+HOST_OVERRIDE("_ZN6porter6global8Ugcstore15InsertToItemBoxERKNS0_26UgcstoreInsertToItemBoxArgE", ov_ret_zero);
+HOST_OVERRIDE("_ZN6porter6global8Ugcstore19WithdrawFromItemBoxERKNS0_30UgcstoreWithdrawFromItemBoxArgE", ov_ret_zero);
+HOST_OVERRIDE("_ZN6porter6global8Ugcstore20UpdateAmiiboUsedDataEPN4sead6BufferINS0_22UgcstoreAmiiboUsedDataEEEPiS7_", ov_ret_zero);
+HOST_OVERRIDE("_ZN6porter6global8Ugcstore27SetDailyChallengeEffectUsedEN2nn4time9PosixTimeE", ov_ret_zero);
+HOST_OVERRIDE("_ZN6porter6global8Ugcstore9GetStatusEPNS0_14UgcstoreStatusERKN4sead14SafeStringBaseIcEEPKcm", ov_ret_zero);
+HOST_OVERRIDE("_ZN6porter6global9Messaging13invokeRequestEv", ov_noop);
+HOST_OVERRIDE("_ZN6porter6global9Messaging17sendMemoryMessageERKNS0_18MessagingMemoryArgE", ov_ret_zero);
+HOST_OVERRIDE("_ZN6porter6global9Messaging20sendConciergeMessageERKNS0_21MessagingConciergeArgE", ov_ret_zero);
+HOST_OVERRIDE("_ZN6porter6global9Messaging23invokeReceivedMessages_Ev", ov_noop);
+HOST_OVERRIDE("_ZN6porter6global9Messaging24sendSaveDataFlagsMessageEPN4sead10IDelegate1IPNS3_IRKNS0_39MessagingUpdateSaveDataFlagsCallbackArgEEEEE", ov_ret_zero);
+HOST_OVERRIDE("_ZN6porter6global9Messaging8instanceEv", ov_ret_zero);
+HOST_OVERRIDE("_ZNK6porter6global11Environment14getCredentialsEPNS0_11CredentialsE", ov_ret_zero);
+HOST_OVERRIDE("_ZNK6porter6global11Environment18ForEachVoiceMemoryEPN4sead10IDelegate2IiRKNS0_19VoiceMemorySpotInfoEEE", ov_noop);
+HOST_OVERRIDE("_ZNK6porter6global11Environment18GetVoiceMemoryInfoEPNS0_19VoiceMemorySpotInfoEi", ov_ret_zero);
+HOST_OVERRIDE("_ZNK6porter6global11Environment21getNplnUserIdForDebugEPN4sead22BufferedSafeStringBaseIcEE", ov_ret_zero);
+HOST_OVERRIDE("_ZNK6porter6global11Environment21isVirtualAmiiboTargetEi", ov_ret_zero);
+
 static void ov_ro_load_module(Cpu *c) {
     uint64_t mod = c->x[0];
     uint64_t image = c->x[1];
@@ -1889,9 +2001,9 @@ HOST_OVERRIDE("_ZN2nn4pctl27CheckStereoVisionPermissionEb", ov_ret_one);
 HOST_OVERRIDE("_ZN2nn5album10InitializeEv", ov_ret_zero);
 HOST_OVERRIDE("_ZN2nn5album8FinalizeEv", ov_noop);
 HOST_OVERRIDE("_ZN2nn5album14SaveScreenshotEPKvmNS0_9ImageSizeENS0_17AlbumReportOptionE", ov_bcat_unavailable);
-HOST_OVERRIDE("_ZN2nn3nfp7UnmountERKNS0_12DeviceHandleE", ov_nfp_no_device);
-HOST_OVERRIDE("_ZN2nn3nfp5MountERKNS0_12DeviceHandleENS0_9ModelTypeE", ov_nfp_no_device);
-HOST_OVERRIDE("_ZN2nn3nfp13GetCommonInfoEPNS0_10CommonInfoERKNS0_12DeviceHandleE", ov_nfp_no_device);
+HOST_OVERRIDE("_ZN2nn3nfp7UnmountERKNS0_12DeviceHandleE", ov_nfp_unmount);
+HOST_OVERRIDE("_ZN2nn3nfp5MountERKNS0_12DeviceHandleENS0_9ModelTypeE", ov_nfp_mount);
+HOST_OVERRIDE("_ZN2nn3nfp13GetCommonInfoEPNS0_10CommonInfoERKNS0_12DeviceHandleE", ov_nfp_get_common_info);
 HOST_OVERRIDE("_ZN2nn7account29LoadCachedNintendoAccountInfoEPNS0_25CachedNintendoAccountInfoERKNS0_10UserHandleEPvm", ov_cached_account_info);
 
 // nn::time timezone rules & async network clock task

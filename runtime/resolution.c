@@ -131,7 +131,19 @@ static int bigger(void) {
     return R.ow != BASE_W || R.oh != BASE_H || R.scene_set;
 }
 
+static uint64_t totkns2_heap_extra_kib(void) {
+    if (!game_profile_has(GAME_QUIRK_SCALE_RES_TIER)) return 0;
+    const char *v = cfg_value("NS2_RESOLUTION");
+    int lines = (v && strcmp(v, "original") != 0) ? atoi(v) : 0;
+    if (lines <= 1440) return 0;
+    // Switch 2 TotK ships 2560x1440 canvas (DynamicTextureAllocatorMem=208 MiB, Graphics=394 MiB).
+    // 3840x2160 (4K) is 2.25x pixel area for both canvas and full-res DLAA scene targets -> +520 MiB safe headroom.
+    return 532480ull;
+}
+
 uint64_t res_heap_extra_kib(void) {
+    uint64_t ns2 = totkns2_heap_extra_kib();
+    if (ns2) return ns2;
     if (!bigger()) return 0;
     double grow = fmax(0.0, (double)R.ow * R.oh / (BASE_W * BASE_H) - 1.0) +
                   fmax(0.0, (double)R.sw * R.sh / (SCENE_W * SCENE_H) - 1.0);
@@ -239,6 +251,18 @@ void res_init(void) {
         const RtGameProfile *gp = game_profile();
         int is_mtf = (gp->short_name && !strcmp(gp->short_name, "mtf"));
         int lines = mtf_latch_boot_lines();
+        if (game_profile_has(GAME_QUIRK_SCALE_RES_TIER)) {
+            if (res_heap_extra_kib() > 0) fs_init();
+            uint32_t ow = 0, oh = 0;
+            res_totkns2_output_size(&ow, &oh);
+            float sc = res_totkns2_live_scene_scale();
+            uint32_t sw = (uint32_t)lroundf((float)ow * sc) & ~1u;
+            uint32_t sh = (uint32_t)lroundf((float)oh * sc) & ~1u;
+            rt_log("resolution: Switch 2 TotK canvas %ux%u, initial 3D scene %ux%u (%.0f%%; heap +%llu KiB, HeapDef=%s)",
+                   ow, oh, sw, sh, (double)sc * 100.0, (unsigned long long)res_heap_extra_kib(),
+                   R.heapdef_ok ? "grown" : "stock");
+            return;
+        }
         rt_log("resolution: Universal NS2 live hooks active for %s (Docked %ux%u, Handheld %ux%u)",
                gp->display_name, gp->docked_w, gp->docked_h, gp->handheld_w, gp->handheld_h);
         if (is_mtf) {
@@ -364,6 +388,13 @@ void res_display_size(unsigned out[2]) {
     }
     uint32_t tw = 0, th = 0;
     res_mtf_size(&tw, &th);
+    if (!tw && !th && game_profile_has(GAME_QUIRK_SCALE_RES_TIER)) {
+        int pl = res_upscaler_preset_lines();
+        if (pl > 0) {
+            th = (uint32_t)pl & ~1u;
+            tw = ((uint32_t)pl * 16u / 9u) & ~1u;
+        }
+    }
     if (tw && th) {
         out[0] = tw;
         out[1] = th;
@@ -384,6 +415,17 @@ void res_display_size(unsigned out[2]) {
 }
 
 void res_sizes(unsigned out[2], unsigned scene[2]) {
+    if (game_profile_has(GAME_QUIRK_SCALE_RES_TIER)) {
+        uint32_t ow = 2560, oh = 1440;
+        res_totkns2_output_size(&ow, &oh);
+        float sc = res_totkns2_live_scene_scale();
+        if (out) { out[0] = ow; out[1] = oh; }
+        if (scene) {
+            scene[0] = ((uint32_t)lroundf((float)ow * sc)) & ~1u;
+            scene[1] = ((uint32_t)lroundf((float)oh * sc)) & ~1u;
+        }
+        return;
+    }
     decide();
     out[0] = R.ow ? R.ow : BASE_W;
     out[1] = R.oh ? R.oh : BASE_H;
@@ -473,6 +515,208 @@ static int mtf_latch_boot_lines(void) {
     int lines = parse_mtf_lines_cfg();
     __atomic_store_n(&g_mtf_boot_lines, lines, __ATOMIC_RELAXED);
     return lines;
+}
+
+int res_preset_scale_pct(const char *preset) {
+    if (!preset || !*preset) return 67;
+    if (!strcmp(preset, "native")) return 100;
+    if (!strcmp(preset, "ultra_quality")) return 77;
+    if (!strcmp(preset, "quality")) return 67;
+    if (!strcmp(preset, "balanced")) return 58;
+    if (!strcmp(preset, "performance")) return 50;
+    if (!strcmp(preset, "ultra_performance")) return 33;
+    return 67;
+}
+
+int res_preset_to_lines(const char *preset) {
+    if (!preset || !*preset) return 2160;
+    if (!strcmp(preset, "performance") || !strcmp(preset, "ultra_performance")) return 1080;
+    if (!strcmp(preset, "balanced")) return 1440;
+    return 2160; // native / ultra_quality / quality -> Switch 2 Tier 0 (3840x2160 canvas, 2560x1440 3D scene)
+}
+
+int res_upscaler_preset_lines(void) {
+    const char *up = cfg_value("NS2_UPSCALER");
+    if (up && (!strcmp(up, "off") || !strcmp(up, "bilinear"))) return 2160;
+    return res_preset_to_lines(cfg_value("NS2_UPSCALER_PRESET"));
+}
+
+// ---- Switch 2 TotK Native Output Canvas (1080p/1440p/4K) + Live 3D Scene Resolution Scale Hooks
+// Switch 2 TotK (1.4.3) allocates a 3840x2160 swapchain in f_7000c0b0e0 and natively recognizes 3840x2160
+// (enum 6) in DisplayConfiguration::setOutputResolution (f_70006104c0), while f_700094e210 initializes the
+// docked resolution table to 2560x1440 and f_70006b8580 returns the live per-frame 3D scene scale float.
+// Wrapping these three functions enables true 3840x2160 HUD/post-process canvas + real live DLSS/FSR/XeSS
+// Super Resolution upscaling (e.g. 1920x1080 -> 3840x2160 Performance Preset M) with zero dynamic-res drops.
+void res_totkns2_output_size(uint32_t *w, uint32_t *h) {
+    int lines = res_mtf_lines();
+    uint32_t ow = 2560, oh = 1440;
+    if (lines >= 2160) {
+        if (R.heapdef_ok || !res_heap_extra_kib()) {
+            ow = 3840; oh = 2160;
+        } else {
+            ow = 2560; oh = 1440;
+        }
+    } else if (lines >= 1440 || lines <= 0) {
+        ow = 2560; oh = 1440;
+    } else if (lines >= 1080) {
+        ow = 1920; oh = 1080;
+    } else if (lines >= 900) {
+        ow = 1600; oh = 900;
+    } else {
+        ow = 1280; oh = 720;
+    }
+    if (w) *w = ow;
+    if (h) *h = oh;
+}
+
+float res_totkns2_live_scene_scale(void) {
+    const char *up = cfg_value("NS2_UPSCALER");
+    float sc = 1.0f;
+    if (!up || !strcmp(up, "off") || !strcmp(up, "bilinear")) {
+        sc = 1.0f;
+    } else if (!strcmp(up, "xess")) {
+        const char *xq = cfg_value("NS2_XESS_QUALITY");
+        if (!xq || !strcmp(xq, "ultra_quality")) sc = 2.0f / 3.0f;
+        else if (!strcmp(xq, "aa")) sc = 1.0f;
+        else if (!strcmp(xq, "ultra_quality_plus")) sc = 0.77f;
+        else if (!strcmp(xq, "quality")) sc = 0.59f;
+        else if (!strcmp(xq, "balanced")) sc = 0.50f;
+        else if (!strcmp(xq, "performance")) sc = 0.43f;
+        else if (!strcmp(xq, "ultra_performance")) sc = 1.0f / 3.0f;
+        else sc = 2.0f / 3.0f;
+    } else {
+        const char *p = cfg_value("NS2_UPSCALER_PRESET");
+        if (!p || !strcmp(p, "quality")) sc = 2.0f / 3.0f;
+        else if (!strcmp(p, "native")) sc = 1.0f;
+        else if (!strcmp(p, "ultra_quality")) sc = 0.77f;
+        else if (!strcmp(p, "balanced")) sc = 0.58f;
+        else if (!strcmp(p, "performance")) sc = 0.50f;
+        else if (!strcmp(p, "ultra_performance")) sc = 1.0f / 3.0f;
+        else sc = 2.0f / 3.0f;
+    }
+    uint32_t ow = 2560, oh = 1440;
+    res_totkns2_output_size(&ow, &oh);
+    float min_sc = ow ? (640.0f / (float)ow) : 0.333334f;
+    if (sc < min_sc) sc = min_sc;
+    if (sc > 1.0f) sc = 1.0f;
+    return sc;
+}
+
+static uint8_t totkns2_res_enum(uint32_t w, uint32_t h) {
+    if (w == 3840 && h == 2160) return 6;
+    if (w == 2560 && h == 1440) return 5;
+    if (w == 1920 && h == 1080) return 4;
+    if (w == 1600 && h == 900) return 3;
+    if (w == 1280 && h == 720) return 2;
+    return 7;
+}
+
+extern void __real_f_700094e210(Cpu *c) __attribute__((weak));
+extern void __real_f_70006104c0(Cpu *c) __attribute__((weak));
+extern void __real_f_70006b8580(Cpu *c) __attribute__((weak));
+extern void __real_f_70006bb348(Cpu *c) __attribute__((weak));
+
+void __wrap_f_70006bb348(Cpu *c) {
+    uint64_t self = c->x[0];
+    if (__real_f_70006bb348) __real_f_70006bb348(c);
+    else {
+        GuestFn orig = rt_dispatch_lookup(0x70006bb348ull);
+        if (orig) orig(c);
+    }
+    if (!game_profile_has(GAME_QUIRK_SCALE_RES_TIER) || !self || !plat_mem_readable(self + 0xe10ull, 12)) return;
+    uint32_t ow = 2560, oh = 1440;
+    res_totkns2_output_size(&ow, &oh);
+    float fw = (float)ow, fh = (float)oh;
+    uint32_t bw = 0, bh = 0;
+    memcpy(&bw, &fw, 4);
+    memcpy(&bh, &fh, 4);
+    ST32(self + 0xe10ull, bw);
+    ST32(self + 0xe14ull, bw);
+    ST32(self + 0xe18ull, bh);
+}
+
+void __wrap_f_700094e210(Cpu *c) {
+    uint64_t disp = c->x[0];
+    if (__real_f_700094e210) __real_f_700094e210(c);
+    else {
+        GuestFn orig = rt_dispatch_lookup(0x700094e210ull);
+        if (orig) orig(c);
+    }
+    if (!game_profile_has(GAME_QUIRK_SCALE_RES_TIER) || !disp || !plat_mem_readable(disp, 0x520)) return;
+    uint32_t ow = 2560, oh = 1440;
+    res_totkns2_output_size(&ow, &oh);
+    uint8_t en = totkns2_res_enum(ow, oh);
+    uint64_t packed = ((uint64_t)oh << 32) | (uint64_t)ow;
+
+    uint32_t orig_w10 = LD32(disp + 0x10ull), orig_h10 = LD32(disp + 0x14ull);
+    uint32_t orig_wf4 = LD32(disp + 0xf4ull), orig_hf4 = LD32(disp + 0xf8ull);
+    uint32_t orig_w500 = LD32(disp + 0x500ull), orig_h500 = LD32(disp + 0x504ull);
+    float orig_sx = 0.0f, orig_sy = 0.0f;
+    uint32_t sx_bits = LD32(disp + 0x2d4ull), sy_bits = LD32(disp + 0x2d8ull);
+    memcpy(&orig_sx, &sx_bits, 4);
+    memcpy(&orig_sy, &sy_bits, 4);
+
+    // Patch all 5 docked resolution tables (8 slots x 12 bytes each: u32 w, u32 h, u8 enum)
+    static const uint32_t tbl_offs[5] = {0xf4u, 0x154u, 0x1b4u, 0x214u, 0x274u};
+    for (int t = 0; t < 5; t++) {
+        for (int s = 0; s < 8; s++) {
+            uint64_t ea = disp + tbl_offs[t] + (uint64_t)s * 12ull;
+            ST64(ea, packed);
+            ST8(ea + 8ull, en);
+        }
+    }
+    // Set all 3 docked GraphicsScale tier scale pairs to (1.0f, 1.0f) so output & max scene equal ow x oh
+    const uint32_t one_f = 0x3f800000u;
+    for (int k = 0; k < 6; k++) ST32(disp + 0x2d4ull + (uint64_t)k * 4ull, one_f);
+    ST64(disp + 0x10ull, packed);
+    ST8(disp + 0x18ull, en);
+    ST64(disp + 0x508ull, packed);
+    uint32_t flags = LD32(disp + 0x8ull);
+    ST32(disp + 0x8ull, flags | 0x200000u);
+
+    rt_log("resolution: Switch 2 DisplayConfig patched -> %ux%u (enum %u; was +0x10=%ux%u +0xf4=%ux%u +0x500=%ux%u tier0=%.3fx%.3f)",
+           ow, oh, (unsigned)en, orig_w10, orig_h10, orig_wf4, orig_hf4, orig_w500, orig_h500,
+           (double)orig_sx, (double)orig_sy);
+}
+
+void __wrap_f_70006104c0(Cpu *c) {
+    if (game_profile_has(GAME_QUIRK_SCALE_RES_TIER) && (uint32_t)c->x[2] == 0 && c->x[1] &&
+        plat_mem_readable(c->x[1], 8)) {
+        uint32_t ow = 2560, oh = 1440;
+        res_totkns2_output_size(&ow, &oh);
+        ST32(c->x[1], ow);
+        ST32(c->x[1] + 4ull, oh);
+    }
+    if (__real_f_70006104c0) __real_f_70006104c0(c);
+    else {
+        GuestFn orig = rt_dispatch_lookup(0x70006104c0ull);
+        if (orig) orig(c);
+    }
+}
+
+void __wrap_f_70006b8580(Cpu *c) {
+    if (__real_f_70006b8580) __real_f_70006b8580(c);
+    else {
+        GuestFn orig = rt_dispatch_lookup(0x70006b8580ull);
+        if (orig) orig(c);
+    }
+    if (!game_profile_has(GAME_QUIRK_SCALE_RES_TIER)) return;
+    static float last_scale = -1.0f;
+    float sc = res_totkns2_live_scene_scale();
+    uint32_t bits = 0;
+    memcpy(&bits, &sc, 4);
+    uint32_t orig_flag = (uint32_t)(c->x[0] >> 32);
+    uint32_t flag = (sc != last_scale || orig_flag == 0u) ? 0u : 2u;
+    if (sc != last_scale) {
+        last_scale = sc;
+        uint32_t ow = 2560, oh = 1440;
+        res_totkns2_output_size(&ow, &oh);
+        uint32_t sw = ((uint32_t)lroundf((float)ow * sc)) & ~1u;
+        uint32_t sh = ((uint32_t)lroundf((float)oh * sc)) & ~1u;
+        rt_log("resolution: Switch 2 live 3D scene scale -> %.1f%% (%ux%u -> %ux%u, dynamic-res locked)",
+               (double)sc * 100.0, sw, sh, ow, oh);
+    }
+    c->x[0] = ((uint64_t)flag << 32) | (uint64_t)bits;
 }
 
 int res_mtf_lines(void) {

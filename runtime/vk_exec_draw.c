@@ -22,6 +22,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "game_profile.h"
 #include "host.h"
 #include "nvn_api.h"
 #include "nvn_hmap.h"
@@ -30,6 +31,7 @@
 #include "tex.h"
 #include "vk.h"
 #include "vk_exec.h"
+#include "vk_dlaa.h"
 #include "platform/platform.h"
 
 #define MAX_BINDINGS 128
@@ -117,12 +119,14 @@ static struct {
     VkPipeline pipe[2];                  // bound per bind point: 0 graphics, 1 compute
     VkPipeState st;                      // the state vk_pipeline_set_dynamic last recorded
     int st_valid;
+    uint32_t vmask;                      // the vertex bindings st's vertex input reads (valid with st_valid)
     VkBuffer vb[17];                     // vertex buffers last bound
     VkDeviceSize vo[17], vsz[17], vstr[17];
     int vcls[17];                        // their pool class and pool record, for the census
     void *vpool[17];
     NVNbufferRange vin[16];              // the ranges they were resolved from, under vk_mem_gen vgen
     uint64_t vgen;
+    uint32_t vres;                       // bitmask of slots whose vin[]/vb[] resolution matches vgen
     int vb_valid;
     uint8_t support[SUPPORT_BYTES];      // last support buffer and where it lives
     float sup_in[3];                     // the support_fill arguments it was filled from
@@ -1394,7 +1398,7 @@ static int bind_range(VkExec *ex, uint64_t addr, uint64_t size, uint64_t align, 
         VK_MEM_USE(sp);
         if (written && !writeback) vk_mem_guarded_write(ex->in_pass ? VK_NULL_HANDLE : ex->cb, &sp);
         *out = (VkDescriptorBufferInfo){sp.buffer, sp.offset, n};
-        if (writeback) vk_mem_gpu_wrote(&sp, n);
+        if (writeback) vk_mem_gpu_wrote_shader(&sp, n);
         if (written) vk_usnap_drop(addr, n);
         count_use(sp.cls, use, n);
         VK_MEM_BOUND(sp);
@@ -1539,7 +1543,7 @@ static VkBufferView texel_buf_info(VkExec *ex, const GfxShaderRes *r, uint64_t h
         VkBufferView v = get_bview(sp.buffer, fmt, sp.offset, n);
         if (!v) return zbuf_view_for(r, storage);
         if (storage) {
-            vk_mem_gpu_wrote(&sp, n);
+            vk_mem_gpu_wrote_shader(&sp, n);
             vk_usnap_drop(addr, n);
             note_written(ex, addr, n);
         }
@@ -2333,10 +2337,36 @@ static Twin *twin_update(VkExec *ex, const VkTexImage *img) {
     return t;
 }
 
+int vk_exec_draw_samples(VkExec *ex, const GfxShader *fs, const VkTexImage *img) {
+    const GfxShaderRes *res;
+    int n = fs && img ? gfx_shader_resources(fs, GFX_RES_TEX, &res) : 0, hit = 0;
+    if (!n) return 0;
+    vk_texture_lock();
+    for (int i = 0; i < n && !hit; i++) {
+        if (res[i].separate) continue;
+        int cnt = res[i].count ? res[i].count : 1;
+        for (int k = 0; k < cnt && !hit; k++) {
+            uint64_t h = 0;
+            if (!k && vk_exec_ubo_handle_res(&res[i])) h = vk_exec_ubo_handle(ex, NVN_STAGE_FS, &res[i]);
+            else {
+                int slot = res[i].slot + k;
+                h = slot >= 0 && slot < 128 ? ex->tex[NVN_STAGE_FS][slot] : 0;
+            }
+            hit = h && vk_texture_by_id_locked(&ex->tex_pool, (int)(h & 0xfffff), NULL, NULL) == img;
+        }
+    }
+    vk_texture_unlock();
+    return hit;
+}
+
 // The image descriptor of slot h; in a dispatch, a compare-sampled colour image the driver cannot compare is swapped
 // for its depth twin.
 static void tex_info(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage, int separate, VkDescriptorImageInfo *out) {
     tex_info_lookup(ex, r, h, storage, separate, out);
+    if (h && !storage && vk_dlaa_swap_img && ex->in_pass && ex->pass_w > vk_dlaa_swap_img->width + 1) {
+        if (vk_texture_by_id_locked(&ex->tex_pool, (int)(h & 0xfffff), NULL, NULL) == vk_dlaa_swap_img)
+            out->imageView = vk_dlaa_swap_view, out->imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    }
     if (!twin_dispatch || storage || separate || !h || !(r->type & 0x400)) return;
     VkImageViewType vt = res_view_type(r->type);
     if (vt != VK_IMAGE_VIEW_TYPE_2D && vt != VK_IMAGE_VIEW_TYPE_2D_ARRAY) return;
@@ -2379,9 +2409,10 @@ static VkDescriptorSet alloc_set(VkExec *ex, VkDescriptorSetLayout layout) {
 }
 
 static void support_in(const VkExec *ex, float in[3]) {   // what support_fill reads: viewport size, point size
-    in[0] = ex->in_pass && ex->has_vp ? ex->vp[0][2] : (float)ex->pass_w;
-    in[1] = ex->in_pass && ex->has_vp ? ex->vp[0][3] : (float)ex->pass_h;
-    in[2] = ex->point_size > 0 ? ex->point_size : 1.0f;
+    float k = ex->pass_scale > 1 ? (float)ex->pass_scale : 1.0f;
+    in[0] = ex->in_pass && ex->has_vp ? ex->vp[0][2] * k : (float)ex->pass_w;
+    in[1] = ex->in_pass && ex->has_vp ? ex->vp[0][3] * k : (float)ex->pass_h;
+    in[2] = (ex->point_size > 0 ? ex->point_size : 1.0f) * (ex->point_size > 1.0f ? k : 1.0f);
 }
 
 static void support_fill(uint8_t *b, float w, float h, float point_size) {
@@ -2888,15 +2919,17 @@ static void record_fixed(VkExec *ex) {
         if (max_vp < 1) max_vp = 1;
         uint32_t n = max_vp;
         VkViewport vs[16];
+        float k = ex->pass_scale > 1 ? (float)ex->pass_scale : 1.0f;
         for (uint32_t i = 0; i < n; i++) {
             float x = 0, y = 0, w = (float)ex->pass_w, h = (float)ex->pass_h;
             if (ex->has_vp) {
                 int src = (ex->vp[i][2] > 0.0f || ex->vp[i][3] > 0.0f) ? (int)i : 0;
-                x = ex->vp[src][0], y = ex->vp[src][1], w = ex->vp[src][2], h = ex->vp[src][3];
+                x = ex->vp[src][0] * k, y = ex->vp[src][1] * k, w = ex->vp[src][2] * k, h = ex->vp[src][3] * k;
             }
             clamp_viewport_xywh(&x, &y, &w, &h, lim);
             vs[i] = flip ? (VkViewport){x, y + h, w, -h, ex->depth_range[0], ex->depth_range[1]}
                          : (VkViewport){x, y, w, h, ex->depth_range[0], ex->depth_range[1]};
+            vk_dlaa_viewport(ex, &vs[i]);
         }
         vkCmdSetViewportWithCount(cb, n, vs);
         ex->recorded++;
@@ -2949,43 +2982,57 @@ static void record_fixed(VkExec *ex) {
 }
 
 static void bind_vertex_buffers(VkExec *ex) {
-    VkBuffer vb[17];
-    VkDeviceSize vo[17], vsz[17], vstr[17];
-    int vcls[17] = {0};
-    void *vpool[17] = {0};
     int dyn = vk_pipeline_vertex_input_dynamic();
-    // A stream whose range is the one its bound buffer was resolved from, with no pool or mirror change since
-    // (vk_mem_gen, read before any resolve), resolves to that buffer again: most draws change one stream or none.
-    uint64_t gen = vk_mem_gen();
-    int same_gen = B.vb_valid && B.vgen == gen;
-    for (int b = 0; b < 17; b++) {
-        vb[b] = Z.zbuf, vo[b] = 0, vsz[b] = ZERO_BYTES, vstr[b] = b < 16 ? ex->pipe.vstream[b].stride : 0;
-        if (b == VK_PIPE_ZERO_BINDING) continue;
-        const NVNbufferRange *r = &ex->vbuf[b];
-        if (same_gen && B.vin[b].address == r->address && B.vin[b].size == r->size) {
-            vb[b] = B.vb[b], vo[b] = B.vo[b], vsz[b] = B.vsz[b], vcls[b] = B.vcls[b], vpool[b] = B.vpool[b];
-            continue;
-        }
-        VkMemSpan sp;
-        if (!r->address || !vk_mem_resolve(r->address, 1, &sp)) continue;
-        VK_MEM_USE(sp);
-        uint64_t n = r->size && r->size < sp.avail ? r->size : sp.avail;
-        vb[b] = sp.buffer, vo[b] = sp.offset, vsz[b] = n, vcls[b] = sp.cls, vpool[b] = sp.pool;
-    }
-    memcpy(B.vcls, vcls, sizeof vcls), memcpy(B.vpool, vpool, sizeof vpool);
-    memcpy(B.vin, ex->vbuf, sizeof B.vin);
-    B.vgen = gen;
-    if (B.vb_valid && !memcmp(B.vb, vb, sizeof vb) && !memcmp(B.vo, vo, sizeof vo) && !memcmp(B.vsz, vsz, sizeof vsz) &&
-        (dyn || !memcmp(B.vstr, vstr, sizeof vstr)))
-        return;
-    vkCmdBindVertexBuffers2(ex->cb, 0, 17, vb, vo, vsz, dyn ? NULL : vstr);
-    ex->recorded++;
-    for (int b = 0; b < 17; b++)
-        if (vcls[b]) vk_mem_count(vcls[b], VK_MUSE_VB, vsz[b]);
-    if (rt_trace & RT_TRACE_PERF)
+    // Only the streams the draw's vertex input reads (B.vmask, from vk_pipeline_set_dynamic): the game keeps many
+    // streams bound and a draw reads a few. The streams it does not read keep what is bound (deferred frees keep them
+    // alive until the submission completes), so only the changed streams get rebound.
+    uint32_t used = B.st_valid ? B.vmask : VK_PIPE_ALL_BINDINGS;
+    uint32_t chg = 0;
+    if (!B.vb_valid) {   // the command buffer's first bind sets all 17 slots, the zero buffer where nothing resolves
         for (int b = 0; b < 17; b++)
-            if (vpool[b]) vk_mem_bound_note(vpool[b]);
-    memcpy(B.vb, vb, sizeof vb), memcpy(B.vo, vo, sizeof vo), memcpy(B.vsz, vsz, sizeof vsz), memcpy(B.vstr, vstr, sizeof vstr);
+            B.vb[b] = Z.zbuf, B.vo[b] = 0, B.vsz[b] = ZERO_BYTES, B.vstr[b] = b < 16 ? ex->pipe.vstream[b].stride : 0,
+            B.vcls[b] = 0, B.vpool[b] = NULL;
+        B.vres = 0, chg = VK_PIPE_ALL_BINDINGS;
+    }
+    // A stream whose range is the one its bound buffer was resolved from, with no pool or mirror change since
+    // (vk_mem_gen, read before any resolve), resolves to that buffer again: most draws change one stream or none. A
+    // change of vk_mem_gen voids the resolutions of every slot, read by this draw or not.
+    uint64_t gen = vk_mem_gen();
+    if (B.vgen != gen) B.vres = 0;
+    B.vgen = gen;
+    for (int b = 0; b < 17; b++) {
+        if (!(used >> b & 1)) continue;
+        VkBuffer nb = Z.zbuf;
+        VkDeviceSize no = 0, nsz = ZERO_BYTES, nstr = b < 16 ? ex->pipe.vstream[b].stride : 0;
+        int ncls = 0;
+        void *npool = NULL;
+        if (b != VK_PIPE_ZERO_BINDING) {
+            const NVNbufferRange *r = &ex->vbuf[b];
+            if ((B.vres >> b & 1) && B.vin[b].address == r->address && B.vin[b].size == r->size) {
+                nb = B.vb[b], no = B.vo[b], nsz = B.vsz[b], ncls = B.vcls[b], npool = B.vpool[b];
+            } else {
+                VkMemSpan sp;
+                if (r->address && vk_mem_resolve(r->address, 1, &sp)) {
+                    VK_MEM_USE(sp);
+                    nb = sp.buffer, no = sp.offset, nsz = r->size && r->size < sp.avail ? r->size : sp.avail;
+                    ncls = sp.cls, npool = sp.pool;
+                }
+                B.vin[b] = *r, B.vres |= 1u << b;
+            }
+        }
+        if (nb != B.vb[b] || no != B.vo[b] || nsz != B.vsz[b] || (!dyn && nstr != B.vstr[b])) chg |= 1u << b;
+        B.vb[b] = nb, B.vo[b] = no, B.vsz[b] = nsz, B.vstr[b] = nstr, B.vcls[b] = ncls, B.vpool[b] = npool;
+    }
+    if (!chg) return;
+    // One bind over the changed slots; the slots between them get what they hold again.
+    int lo = __builtin_ctz(chg), hi = 31 - __builtin_clz(chg);
+    vkCmdBindVertexBuffers2(ex->cb, (uint32_t)lo, (uint32_t)(hi - lo + 1), &B.vb[lo], &B.vo[lo], &B.vsz[lo],
+                            dyn ? NULL : &B.vstr[lo]);
+    ex->recorded++;
+    for (int b = lo; b <= hi; b++) {
+        if (B.vcls[b]) vk_mem_count(B.vcls[b], VK_MUSE_VB, B.vsz[b]);
+        if ((rt_trace & RT_TRACE_PERF) && B.vpool[b]) vk_mem_bound_note(B.vpool[b]);
+    }
     B.vb_valid = 1;
 }
 
@@ -3083,7 +3130,11 @@ static int stage_diag_skip(const VkExec *ex, const GfxShader *vs) {
 
 static int light_quad_fault_skip(const VkExec *ex, const GfxShader *vs, const GfxShader *fs, int32_t count) {
     static int on = -1;
-    if (on < 0) on = !rt_game_version && cfg_bool("TOTK_FIX_VS_FAULT");   // 0: Bananza (all GPU vendors)
+    if (on < 0) {
+        const RtGameProfile *gp = game_profile();
+        int is_dkb = gp && gp->short_name && !strcmp(gp->short_name, "dkb");
+        on = is_dkb && cfg_bool("TOTK_FIX_VS_FAULT");   // Bananza only (all GPU vendors)
+    }
     if (!on || !vs) return 0;
     const uint8_t *ctl, *code = NULL;
     uint32_t len;
@@ -3462,6 +3513,7 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     if (light_quad_fault_skip(ex, vs, fs, count) || skip_vs_listed(ex) || skip_fs_listed(ex)) return 0;
     if (!vs || (has_fs && !fs) || (want_gs && (!has_gs || !gs)) ||
         (want_tcs && (!has_tcs || !tcs)) || (want_tes && (!has_tes || !tes))) return 0;
+    if (vk_dlaa_skip_draw(ex, fs)) return 0;
     if (!geometry_feedback_safe(ex, vs, gs)) return 0;
     uint32_t fbl = feedback_prepare(ex, fs);
     VkPipeState s = ex->pipe;
@@ -3555,10 +3607,11 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     }
     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
     if (!B.st_valid || memcmp(&B.st, &s, sizeof s)) {
-        vk_pipeline_set_dynamic(ex->cb, &s);
+        B.vmask = vk_pipeline_set_dynamic(ex->cb, &s);
         ex->recorded++;
         B.st = s, B.st_valid = 1;
     }
+    vk_dlaa_draw(ex);
     record_fixed(ex);
     repeat_stats(ex, info);
     bind_resources(ex, info);
@@ -3596,7 +3649,11 @@ static int indirect_reset_draw(VkExec *ex, const p_draw *d) {
     // Both settings are fixed for the run (TOTK_FIX_INDIRECT_RESET needs a restart), so read them once: this
     // runs ahead of every draw.
     static int on = -1;
-    if (on < 0) on = !rt_game_version && cfg_bool("TOTK_FIX_INDIRECT_RESET") && !getenv("DKB_SKIP_DRAWS");
+    if (on < 0) {
+        const RtGameProfile *gp = game_profile();
+        int is_dkb = gp && gp->short_name && !strcmp(gp->short_name, "dkb");
+        on = is_dkb && cfg_bool("TOTK_FIX_INDIRECT_RESET") && !getenv("DKB_SKIP_DRAWS");
+    }
     if (!on || !c0_on() || ex->render_disabled ||
         !ex->prog || ex->prog->nstage != 2 || d->prim != NVN_DRAW_PRIMITIVE_POINTS ||
         d->count <= 0 || d->first < 0 || d->base_instance || d->instances != 1) return 0;

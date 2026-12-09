@@ -26,21 +26,29 @@ void main() {
     if (w4 >= pc.lin_row_words || y >= pc.rows || z >= pc.slices) return;
 
     uint x = w4 * 4u;
-    uint bh = 1u << pc.th;
+    bool legacy = (pc.th & 0x80000000u) != 0u;
+    uint th = pc.th & 0x7fffffffu;
+    uint bh = 1u << th;
     uint bd = 1u << pc.td;
     uint gobs_x = (pc.row_bytes + 63u) >> 6;
     uint bh8 = bh << 3;
     uint blocks_y = (pc.rows + bh8 - 1u) / bh8;
-    uint block_bytes = 512u << (pc.th + pc.td);
+    uint block_bytes = 512u << (th + pc.td);
 
     uint z_in_blk = z & (bd - 1u);
     uint y_in_blk = y & (bh8 - 1u);
-    uint gob = ((z_in_blk << pc.th) + (y_in_blk >> 3)) * 512u;
+    uint gob = ((z_in_blk << th) + (y_in_blk >> 3)) * 512u;
 
     uint xm = x & 63u;
     uint ym = y & 7u;
-    uint gob_off = ((xm >> 5) << 8) + ((ym >> 2) << 7) + (((xm & 31u) >> 4) << 6)
-                 + (((ym & 3u) >> 1) << 5) + ((ym & 1u) << 4) + (xm & 15u);
+    uint gob_off;
+    if (legacy) {
+        gob_off = ((xm >> 5) << 8) + ((ym >> 1) << 6) + (((xm & 31u) >> 4) << 5)
+                + ((ym & 1u) << 4) + (xm & 15u);
+    } else {
+        gob_off = ((xm >> 5) << 8) + ((ym >> 2) << 7) + (((xm & 31u) >> 4) << 6)
+                + (((ym & 3u) >> 1) << 5) + ((ym & 1u) << 4) + (xm & 15u);
+    }
 
     uint byte_off = (z >> pc.td) * gobs_x * blocks_y * block_bytes
                   + (y / bh8) * gobs_x * block_bytes

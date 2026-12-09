@@ -39,6 +39,7 @@ typedef struct {
     uint32_t level, base_layer, layers;  // subresource of the view; of a 3D image: depth planes
     uint8_t is3d;                        // a 3D image (colour only), viewed through 2D views of its slices
     uint8_t blocks;                      // a BC image viewed as one texel per block (VkTexImage.block_views)
+    uint8_t scale;                       // 1, or VkTexImage.scale (2..4) for enlarged shadow maps
     uint32_t width, height, samples;     // extent of that level; with blocks, in blocks
     int32_t nvn_format;                  // NVNformat of the view (VkPipeState.color_fmt / depth_fmt)
     const VkTexImage *img;               // the image (fb_usage, fb_learned)
@@ -60,6 +61,7 @@ typedef struct VkExec {
     int rt_resolved;                   // color[] and depth hold this command buffer's images for rt
     VkExecTarget color[8], depth;        // resolved targets
     uint32_t pass_w, pass_h, pass_layers;            // render area and layer count of the open (or next) pass
+    uint32_t pass_scale;                              // 1, or TOTK_SHADOW_SCALE when rendering into an enlarged shadow map
     int pass_noatt;                                   // the pass has no attachment: its size follows the draws (vk_exec_noatt_dims)
     VkFormat pass_color[8], pass_depth, pass_stencil; // attachment formats of the pass (VkPipelineRenderingCreateInfo);
                                                       // VK_FORMAT_UNDEFINED: none
@@ -214,3 +216,8 @@ void vk_exec_oq_pass_end(VkExec *ex);
 // landed in guest memory (completion callbacks ran). Used from pool/buffer InvalidateMappedRange.
 void vk_exec_oq_sync_range(uint64_t addr, uint64_t size);
 void vk_exec_mark_depth_cleared(const VkTexImage *img, uint32_t base_layer, uint32_t layers);
+// vk_dlaa.c: once DLSS has upscaled the scene this frame, passes larger than the scene's light target
+// sample DLSS's upscaled output view instead of the raw jittered scene target.
+extern const VkTexImage *vk_dlaa_swap_img;
+extern VkImageView vk_dlaa_swap_view;
+int vk_exec_draw_samples(VkExec *ex, const GfxShader *fs, const VkTexImage *img);

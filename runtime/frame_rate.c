@@ -39,6 +39,7 @@
 
 #include "cfg.h"
 #include "gfx.h"
+#include "game_profile.h"
 #include "host.h"
 #include "layout.h"
 #include "platform/platform.h"
@@ -71,48 +72,49 @@ static void frame_limit_live(void);
 
 void frame_step_init(void) {
     int fps60 = rt_patch_set("fps60"), realtime = rt_patch_set("realtime"), cloth = rt_patch_set("cloth");
-    const char *rt_cfg = cfg_value("DKB_REALTIME");
-    int rt_enabled = !rt_cfg || (strcmp(rt_cfg, "0") != 0 && strcmp(rt_cfg, "off") != 0);
-    void *page = rt_patch_page();
-    if (page && (realtime >= 0 || rt_enabled)) {
-        step_word = (_Atomic uint64_t *)page;
-        step_interval = (_Atomic uint32_t *)((uint8_t *)page + 8);
+    if (realtime < 0) {
+        frame_limit_live();
+        rt_log("frame rate: native game timing (whole-vsync steps, no realtime patch table)");
+        return;
+    }
+    if (!rt_patch_enabled(realtime) && cloth >= 0 && rt_patch_enabled(cloth)) {
+        rt_patch_disable(cloth);
+        rt_log("frame rate: cloth clock off, it needs the real-time step (NS2_REALTIME=0)");
+    }
+    if (rt_patch_enabled(realtime)) {
+        step_word = (_Atomic uint64_t *)rt_patch_page();
+        step_interval = (_Atomic uint32_t *)((uint8_t *)rt_patch_page() + 8);
         step_store((float)STEP_FIRST_S);
     }
     frame_limit_live();
-    rt_log("frame rate: dynamic pacing active, limit=%d fps, realtime=%s (%s)",
-           limit_hz, step_word ? "real-time step (Dynamic FPS)" : "adaptive",
-           fps60 >= 0 && rt_patch_enabled(fps60) ? "1..3" : "vsync decoupled");
+    rt_log("frame rate: present interval %s, %s (limit=%d fps)",
+           fps60 >= 0 && rt_patch_enabled(fps60) ? "1..3 (above 30 fps)" : "native",
+           step_word ? "real-time step (Dynamic FPS)" : "whole-vsync steps", limit_hz);
 }
 
-int frame_step_realtime(void) {
-    const char *rt_cfg = cfg_value("DKB_REALTIME");
-    int rt_enabled = !rt_cfg || (strcmp(rt_cfg, "0") != 0 && strcmp(rt_cfg, "off") != 0);
-    return step_word != NULL || rt_enabled;
-}
+int frame_step_realtime(void) { return step_word != NULL; }
 
-// The frame limit (menu, DKB_FPS_LIMIT, live): 30, 60, 90, 120, 144, any whole rate from 30 to 360, or display (the
-// refresh rate of the window's monitor). Unset, the older DKB_FPS60=0 still means 30. A limit of 30 switches the set
-// fps60 off (the shipping minimum interval 2), every other limit switches it on; the controller reads its minimum
-// interval from the patched sites each frame. With the real-time step the pacer holds frames to the limit; above 60
-// only the pacer changes, as the step has no lower bound. Without it the game steps whole 60 Hz vsyncs and the pacer
-// follows the game's interval, so the limit stops at 60.
+// The frame limit (menu, NS2_FPS_LIMIT, live): 30, 60, 90, 120, 144, 165, 240, or display (the refresh rate of the
+// window's monitor). Without a real-time patch table (step_word == NULL), the pacer always respects the game's own
+// present interval (o->interval) so simulation speed stays locked to 1.0x wall time.
 #define LIMIT_MIN_HZ 30
-#define LIMIT_MAX_HZ 60
+#define LIMIT_MAX_HZ 240
 static int fps60_set = -2;
 static unsigned limit_seen;
 static int limit_read;
-// limit_hz defined above
 
 static int limit_parse(void) {
-    const char *e = cfg_get("DKB_FPS_LIMIT"), *old = cfg_get("DKB_FPS60");
+    const char *e = cfg_get("NS2_FPS_LIMIT"), *old = cfg_get("NS2_FPS60");
     if (!e || !*e) return old && !strcmp(old, "0") ? 30 : 60;
-    if (!strcmp(e, "30")) return 30;
-    if (!strcmp(e, "60") || !strcmp(e, "display")) return 60;
+    if (!strcmp(e, "display")) return 0;
     char *end;
     long n = strtol(e, &end, 10);
-    if (!*end && n > 0) return n <= 30 ? 30 : 60;
-    rt_log("frame rate: NS2_FPS_LIMIT=%s clamped to 60 fps (30 or 60 supported)", e);
+    if (!*end && n > 0) {
+        if (n < LIMIT_MIN_HZ) return LIMIT_MIN_HZ;
+        if (n > LIMIT_MAX_HZ) return LIMIT_MAX_HZ;
+        return (int)n;
+    }
+    rt_log("frame rate: NS2_FPS_LIMIT=%s invalid, using 60 fps", e);
     return 60;
 }
 
@@ -128,7 +130,7 @@ static void frame_limit_live(void) {
     if (fps60_set >= 0) rt_patch_switch(fps60_set, hz != 30);
     if ((hz > 60 || hz == 0) && !step_word)
         rt_log("frame rate: limits above 60 need the real-time step (NS2_REALTIME=1); 60 fps");
-    else if (hz && hz < 60 && !step_word && !rt_game_version)
+    else if (hz && hz < 60 && !step_word && game_profile()->short_name && !strcmp(game_profile()->short_name, "dkb"))
         // Bananza's own controller picks the present interval and the pacer follows it, so a lower limit is not held
         // without the real-time step (issue #118: a 30 fps limit still ran at 60).
         rt_log("frame rate: limit %d fps needs the real-time step (NS2_REALTIME=1, 'Game speed follows the clock'); the game keeps its own timing", hz);

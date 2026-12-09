@@ -20,15 +20,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "cfg.h"
 #include "fs.h"
 #include "game_profile.h"
 #include "host.h"
+#include "mods.h"
+#include "restbl.h"
 #include "romfs_config.h"
 #include "romfs_path.h"
 #include "platform/platform.h"
 #include "sha256.h"
+
+#include <zstd.h>
 
 #define NH 65536                     // RomFS handle slots
 #define READ_CHUNK (64u << 20)       // largest single read
@@ -39,7 +44,7 @@ typedef struct { uint64_t offset, size; uint32_t name, len; } Entry;
 _Static_assert(sizeof(Entry) == 24, "index entry layout");
 
 typedef struct { uint32_t volume, pad; uint64_t file_id, size, write_time, create_time; } Identity;   // no padding
-typedef struct { uint64_t index, size; char *path, *name; Identity id; } Overlay;
+typedef struct { uint64_t index, size; char *path, *name; Identity id; int prio, mod; } Overlay;
 
 static uint8_t *index_bytes;
 static size_t index_size;
@@ -208,7 +213,7 @@ static uint32_t overlay_slot(uint64_t i) {
 // Loads and checks one overlay folder. A failed check stops the game, except with optional set (the Xbox prompts
 // folder): the folder is dropped, the reason logged, and 0 returned. Returns 1 when the folder is loaded or has no
 // manifest.
-static int overlay_load(const char *dir, int optional) {
+static int overlay_load(const char *dir, int optional, int prio) {
 #define BAD(...) do { if (!optional) rt_fatal(__VA_ARGS__); rt_log(__VA_ARGS__); goto bad; } while (0)
     char path[2100];
     need(snprintf(path, sizeof path, "%s/manifest.tsv", dir) < (int)sizeof path, "overlay path");
@@ -265,7 +270,7 @@ static int overlay_load(const char *dir, int optional) {
         }
         char *copy = strdup(file), *rel = strdup(name);
         need(copy && rel, "overlay path copy");
-        overlays[noverlay++] = (Overlay){i, size, copy, rel, id};
+        overlays[noverlay++] = (Overlay){i, size, copy, rel, id, prio, 0};
         if (noverlay - first <= 16)
             rt_log("RomFS overlay: %s (%llu bytes) %s", name, size, add ? "is added" : "replaces the original");
     }
@@ -284,6 +289,435 @@ bad:
     noverlay = first;
     return 0;
 #undef BAD
+}
+
+// ---- player mods (mods.c) & automatic resource size table merging (restbl.c)
+static uint32_t *folded;
+
+static int folded_order(const void *a, const void *b) {
+    return strcasecmp(entry_name(entry(*(const uint32_t *)a)), entry_name(entry(*(const uint32_t *)b)));
+}
+
+static uint64_t index_any_case(const char *name) {
+    uint64_t i = lower(name);
+    if (i < file_count && !strcmp(entry_name(entry(i)), name)) return i;
+    if (!folded) {
+        folded = malloc(file_count * sizeof *folded);
+        need(folded != NULL, "case-folded index");
+        for (uint64_t k = 0; k < file_count; k++) folded[k] = (uint32_t)k;
+        qsort(folded, file_count, sizeof *folded, folded_order);
+    }
+    uint64_t lo = 0, hi = file_count;
+    while (lo < hi) {
+        uint64_t m = lo + (hi - lo) / 2;
+        if (strcasecmp(entry_name(entry(folded[m])), name) < 0) lo = m + 1;
+        else hi = m;
+    }
+    return lo < file_count && !strcasecmp(entry_name(entry(folded[lo])), name) ? folded[lo] : UINT64_MAX;
+}
+
+static void overlay_push(Overlay o) {
+    if (noverlay == overlay_cap) {
+        overlay_cap = overlay_cap ? overlay_cap * 2 : 16;
+        overlays = realloc(overlays, overlay_cap * sizeof *overlays);
+        need(overlays != NULL, "overlay table");
+    }
+    overlays[noverlay++] = o;
+}
+
+static int other_version(const char *path) {
+    for (const char *p = strstr(path, ".Product."); p; p = strstr(p + 1, ".Product.")) {
+        const char *d = p + strlen(".Product.");
+        if (*d >= '0' && *d <= '9') return 1;
+    }
+    return 0;
+}
+
+static char restbl_rel[256];
+typedef struct { char *file; int mod, other; } Shipped;
+static Shipped *shipped;
+static size_t nshipped;
+
+static int ends_with(const char *s, const char *tail) {
+    size_t n = strlen(s), k = strlen(tail);
+    return n >= k && !strcmp(s + n - k, tail);
+}
+
+static int is_restbl(const char *rel) {
+    return !strncmp(rel, "System/Resource/ResourceSizeTable.", 34) && ends_with(rel, ".rsizetable.zs");
+}
+
+static void shipped_add(const char *file, int mod, int other) {
+    Shipped *grown = realloc(shipped, (nshipped + 1) * sizeof *shipped);
+    char *copy = strdup(file);
+    need(grown && copy, "resource size table list");
+    shipped = grown;
+    shipped[nshipped++] = (Shipped){copy, mod, other};
+}
+
+static void restbl_find(void) {
+    for (uint64_t i = lower("System/Resource/ResourceSizeTable."); i < file_count; i++) {
+        const char *n = entry_name(entry(i));
+        if (strncmp(n, "System/Resource/ResourceSizeTable.", 34)) break;
+        if (is_restbl(n) && strlen(n) < sizeof restbl_rel) {
+            snprintf(restbl_rel, sizeof restbl_rel, "%s", n);
+            return;
+        }
+    }
+}
+
+static void restbl_collect(void) {
+    for (size_t k = 0; k < noverlay; k++)
+        if (restbl_rel[0] && !strcmp(overlays[k].name, restbl_rel)) shipped_add(overlays[k].path, overlays[k].mod, 0);
+}
+
+typedef struct { int k, prio; const char *dir, *rel; } ModWalk;
+static void mod_walk(int k, int prio, const char *dir, const char *rel);
+
+static int mod_walk_cb(const char *leaf, int kind, uint64_t size, void *ctx) {
+    (void)size;
+    const ModWalk *w = ctx;
+    ModInfo *m = mods_at(w->k);
+    char file[4200], path[4200];
+    if (snprintf(file, sizeof file, "%s/%s", w->dir, leaf) >= (int)sizeof file ||
+        snprintf(path, sizeof path, "%s%s%s", w->rel, *w->rel ? "/" : "", leaf) >= (int)sizeof path) {
+        rt_log("mods: %s: path too long under %s; left out", m->name, w->dir);
+        return 1;
+    }
+    if (kind == PLAT_FS_DIR) { mod_walk(w->k, w->prio, file, path); return 1; }
+    if (kind != PLAT_FS_FILE) return 1;
+    if (!romfs_path_valid_relative(path)) {
+        rt_log("mods: %s: %s is not a RomFS path; left out", m->name, path);
+        return 1;
+    }
+    uint64_t i = index_any_case(path);
+    if (i == UINT64_MAX && other_version(path)) {
+        m->other_version++;
+        if (is_restbl(path)) { shipped_add(file, w->k + 1, 1); return 1; }
+    }
+    PlatFile *f = open_read(file);
+    if (!f) { rt_log("mods: %s: cannot open %s; left out", m->name, file); return 1; }
+    Identity id = identity_of(f);
+    plat_file_close(f);
+    char *copy = strdup(file), *rp = strdup(i == UINT64_MAX ? path : entry_name(entry(i)));
+    need(copy && rp, "overlay path copy");
+    overlay_push((Overlay){i == UINT64_MAX ? ADDED : i, id.size, copy, rp, id, w->prio, w->k + 1});
+    return 1;
+}
+
+static void mod_walk(int k, int prio, const char *dir, const char *rel) {
+    ModWalk w = {k, prio, dir, rel};
+    plat_fs_list(dir, mod_walk_cb, &w);
+}
+
+static int contest_order(const void *a, const void *b) {
+    const Overlay *x = a, *y = b;
+    if (x->index != y->index) return (x->index > y->index) - (x->index < y->index);
+    int c = x->index == ADDED ? strcmp(x->name, y->name) : 0;
+    return c ? c : y->prio - x->prio;
+}
+
+static const char *owner_name(const Overlay *o) {
+    return o->mod ? mods_at(o->mod - 1)->name : o->prio ? "romfs_mods" : "the port's patches";
+}
+
+static void overlay_contest(void) {
+    if (!noverlay) return;
+    qsort(overlays, noverlay, sizeof *overlays, contest_order);
+    size_t kept = 0;
+    for (size_t k = 0; k < noverlay; k++) {
+        Overlay *o = &overlays[k], *w = kept ? &overlays[kept - 1] : NULL;
+        if (w && w->index == o->index && (o->index != ADDED || !strcmp(w->name, o->name))) {
+            if (o->mod) {
+                ModInfo *m = mods_at(o->mod - 1);
+                m->overridden++;
+                if (!m->overridden_by[0]) snprintf(m->overridden_by, sizeof m->overridden_by, "%s", owner_name(w));
+            } else if (w->mod) {
+                rt_log("RomFS overlay: %s from mod %s replaces the one of %s", o->name, owner_name(w), owner_name(o));
+            }
+            free(o->path);
+            free(o->name);
+            continue;
+        }
+        if (o->mod) {
+            if (o->index == ADDED) mods_at(o->mod - 1)->added++;
+            else mods_at(o->mod - 1)->replaced++;
+        }
+        overlays[kept++] = *o;
+    }
+    noverlay = kept;
+}
+
+static void mods_overlay_init(void) {
+    mods_scan();
+    int n = mods_count();
+    for (int k = 0; k < n; k++) {
+        const ModInfo *m = mods_at(k);
+        if (m->enabled && (m->kind & MOD_ROMFS) && m->problem == MOD_OK) mod_walk(k, 2 + (n - k), m->romfs, "");
+    }
+}
+
+static void mods_overlay_log(void) {
+    for (int k = 0; k < mods_count(); k++) {
+        const ModInfo *m = mods_at(k);
+        if (!m->enabled || !(m->kind & MOD_ROMFS) || m->problem != MOD_OK) continue;
+        rt_log("mods: %s: %u files served (%u replaced, %u added), %u overridden%s%s, %u for another game version",
+               m->name, m->replaced + m->added, m->replaced, m->added, m->overridden, m->overridden ? " by " : "",
+               m->overridden_by, m->other_version);
+    }
+}
+
+static void *read_served(const char *rel, Overlay **base, size_t *n, const char *keeps) {
+    uint64_t i = lower(rel);
+    *base = NULL;
+    if (i >= file_count || strcmp(entry_name(entry(i)), rel)) {
+        rt_log("RomFS: %s missing; %s", rel, keeps);
+        return NULL;
+    }
+    for (size_t k = 0; k < noverlay; k++)
+        if (overlays[k].index == i) *base = &overlays[k];
+    PlatFile *f = *base ? open_read((*base)->path) : image;
+    uint64_t off = *base ? 0 : entry(i).offset, size = *base ? (*base)->size : entry(i).size;
+    void *in = size && size < (16u << 20) && f ? malloc((size_t)size) : NULL;
+    int ok = in && read_at(f, in, (uint32_t)size, off) == (int64_t)size;
+    if (*base && f) plat_file_close(f);
+    if (!ok) {
+        free(in);
+        rt_log("RomFS: cannot read %s; %s", rel, keeps);
+        return NULL;
+    }
+    *n = (size_t)size;
+    return in;
+}
+
+static int serve_generated(const char *rel, Overlay *base, void *out, size_t out_n, const char *sub, const char *what,
+                           const char *keeps) {
+    char dir[2100], file[2200];
+    const char *leaf = strrchr(rel, '/') ? strrchr(rel, '/') + 1 : rel;
+    need(snprintf(dir, sizeof dir, "%s/%s", rt_config()->profile, sub) < (int)sizeof dir, "generated overlay path");
+    need(snprintf(file, sizeof file, "%s/%s", dir, leaf) < (int)sizeof file, "generated overlay path");
+    plat_file_mkdir_p(dir);
+    int ok = plat_file_write(file, out, out_n);
+    free(out);
+    PlatFile *r = ok ? open_read(file) : NULL;
+    if (!r) { rt_log("RomFS: cannot write %s; %s", file, keeps); return 0; }
+    Identity id = identity_of(r);
+    plat_file_close(r);
+    char *copy = strdup(file);
+    need(copy != NULL, "overlay path copy");
+    if (base) {
+        free(base->path);
+        base->path = copy;
+        base->size = out_n;
+        base->id = id;
+    } else {
+        char *name = strdup(rel);
+        need(name != NULL, "overlay path copy");
+        overlay_push((Overlay){lower(rel), out_n, copy, name, id, 0, 0});
+    }
+    rt_log("RomFS overlay: %s (%zu bytes, %s) replaces %s", file, out_n, what, base ? "the mod's file" : "the original");
+    return 1;
+}
+
+static uint64_t content_size(PlatFile *f, uint64_t off, uint64_t size, const char *rel) {
+    if (!ends_with(rel, ".zs") || !f) return size;
+    uint8_t head[18];
+    uint32_t n = size < sizeof head ? (uint32_t)size : (uint32_t)sizeof head;
+    if (read_at(f, head, n, off) != n) return size;
+    unsigned long long c = ZSTD_getFrameContentSize(head, n);
+    return c == ZSTD_CONTENTSIZE_ERROR ? size : c == ZSTD_CONTENTSIZE_UNKNOWN ? size * 4 : c;
+}
+
+static Restbl *restbl_unpack(const void *z, size_t n) {
+    unsigned long long raw = ZSTD_getFrameContentSize(z, n);
+    if (raw == ZSTD_CONTENTSIZE_UNKNOWN || raw == ZSTD_CONTENTSIZE_ERROR || raw > (64u << 20)) return NULL;
+    uint8_t *d = malloc((size_t)raw ? (size_t)raw : 1);
+    size_t got = d ? ZSTD_decompress(d, (size_t)raw, z, n) : 0;
+    Restbl *t = d && !ZSTD_isError(got) && got == raw ? restbl_parse(d, (size_t)raw) : NULL;
+    free(d);
+    return t;
+}
+
+#define PACK_MAX (256u << 20)
+typedef struct { ZSTD_DDict *dict[4]; unsigned id[4]; int n; ZSTD_DCtx *dctx; } Packs;
+
+static uint8_t *pack_unpack(Packs *ps, const void *z, size_t n, size_t *out_n) {
+    unsigned long long raw = ZSTD_getFrameContentSize(z, n);
+    unsigned id = ZSTD_getDictID_fromFrame(z, n);
+    ZSTD_DDict *dd = NULL;
+    for (int i = 0; i < ps->n; i++)
+        if (ps->id[i] == id) dd = ps->dict[i];
+    if (raw == ZSTD_CONTENTSIZE_UNKNOWN || raw == ZSTD_CONTENTSIZE_ERROR || raw > PACK_MAX || (id && !dd) || !ps->dctx)
+        return NULL;
+    uint8_t *d = malloc(raw ? (size_t)raw : 1);
+    size_t got = !d ? 0 : dd ? ZSTD_decompress_usingDDict(ps->dctx, d, (size_t)raw, z, n, dd)
+                             : ZSTD_decompressDCtx(ps->dctx, d, (size_t)raw, z, n);
+    if (!d || ZSTD_isError(got) || got != raw) { free(d); return NULL; }
+    *out_n = (size_t)raw;
+    return d;
+}
+
+static void pack_dict_add(const char *name, const uint8_t *data, size_t size, void *ctx) {
+    Packs *ps = ctx;
+    ZSTD_DDict *dd = ps->n < 4 && ends_with(name, ".zsdic") ? ZSTD_createDDict(data, size) : NULL;
+    if (!dd) return;
+    ps->dict[ps->n] = dd;
+    ps->id[ps->n++] = ZSTD_getDictID_fromDDict(dd);
+}
+
+static int packs_open(Packs *ps) {
+    Overlay *base;
+    size_t n = 0, rn = 0;
+    ps->dctx = ZSTD_createDCtx();
+    void *z = read_served("Pack/ZsDic.pack.zs", &base, &n, "the members of the mods' packs keep their entries");
+    uint8_t *raw = z ? pack_unpack(ps, z, n, &rn) : NULL;
+    int ok = raw && restbl_sarc_each(raw, rn, pack_dict_add, ps) && ps->n;
+    free(z);
+    free(raw);
+    return ok;
+}
+
+static void packs_close(Packs *ps) {
+    for (int i = 0; i < ps->n; i++) ZSTD_freeDDict(ps->dict[i]);
+    ZSTD_freeDCtx(ps->dctx);
+}
+
+static uint8_t *pack_pair(Packs *ps, const Overlay *o, size_t *n, uint8_t **orig, size_t *orig_n) {
+    uint64_t zn = 0;
+    void *z = plat_file_read(o->path, &zn);
+    uint8_t *mod = z ? pack_unpack(ps, z, (size_t)zn, n) : NULL;
+    free(z);
+    *orig = NULL;
+    if (!mod || o->index == ADDED) return mod;
+    Entry e = entry(o->index);
+    void *g = e.size < READ_CHUNK ? malloc(e.size ? (size_t)e.size : 1) : NULL;
+    if (g && read_at(image, g, (uint32_t)e.size, e.offset) == (int64_t)e.size)
+        *orig = pack_unpack(ps, g, (size_t)e.size, orig_n);
+    free(g);
+    return mod;
+}
+
+typedef struct { const char *pack, *mod; int lines; } PackNote;
+static void pack_note(const char *key, uint32_t was, uint32_t now, void *ctx) {
+    PackNote *pn = ctx;
+    if (pn->lines++ < 16)
+        rt_log("RomFS: resource size table: %s in %s (%s): entry %u -> %u", key, pn->pack, pn->mod, was, now);
+}
+
+static int restbl_packs(Restbl *out, const Restbl *base, int *packs, int *lines) {
+    Packs ps = {0};
+    int raised = 0, opened = 0, bad = 0;
+    *packs = 0;
+    for (size_t k = 0; k < noverlay; k++) {
+        const Overlay *o = &overlays[k];
+        if ((!o->mod && o->prio != 1) || !ends_with(o->name, ".pack.zs")) continue;
+        if (!opened++ && !packs_open(&ps)) {
+            rt_log("RomFS: no zstd dictionary in Pack/ZsDic.pack.zs; the members of mods' packs keep their entries");
+            break;
+        }
+        size_t n = 0, orig_n = 0;
+        uint8_t *orig, *mod = pack_pair(&ps, o, &n, &orig, &orig_n);
+        PackNote pn = {o->name, owner_name(o), *lines};
+        int r = mod ? restbl_pack_raise(out, base, mod, n, orig, orig_n, pack_note, &pn) : -1;
+        if (r < 0 && bad++ < 4) rt_log("RomFS: %s (%s) is not a pack this build reads; its members keep their entries",
+                                       o->name, owner_name(o));
+        *lines = pn.lines;
+        raised += r > 0 ? r : 0;
+        *packs += r > 0;
+        free(mod);
+        free(orig);
+    }
+    packs_close(&ps);
+    return raised;
+}
+
+static void restbl_overlay(void) {
+    int player = 0;
+    for (size_t k = 0; k < noverlay; k++) player |= overlays[k].mod || overlays[k].prio == 1;
+    if (!player || !restbl_rel[0]) return;
+    static const char keeps[] = "mod files that grew may fail to load";
+    double t0 = now_s();
+    uint64_t gi = lower(restbl_rel);
+    Entry ge = entry(gi);
+    void *gz = ge.size < (64u << 20) ? malloc((size_t)ge.size) : NULL;
+    Restbl *base = NULL, *out = NULL;
+    if (gz && read_at(image, gz, (uint32_t)ge.size, ge.offset) == (int64_t)ge.size) {
+        base = restbl_unpack(gz, (size_t)ge.size);
+        out = restbl_unpack(gz, (size_t)ge.size);
+    }
+    free(gz);
+    if (!base || !out) {
+        rt_log("RomFS: cannot read the resource size table %s; %s", restbl_rel, keeps);
+        restbl_free(base);
+        restbl_free(out);
+        return;
+    }
+    int tables = 0, merged = 0, raised = 0, estimated = 0;
+    for (size_t s = 0; s < nshipped; s++) {
+        uint64_t n = 0;
+        void *z = plat_file_read(shipped[s].file, &n);
+        Restbl *t = z ? restbl_unpack(z, (size_t)n) : NULL;
+        free(z);
+        if (!t) { rt_log("RomFS: %s is not a resource size table; left out", shipped[s].file); continue; }
+        tables++;
+        if (!shipped[s].other) {
+            merged += restbl_merge(out, base, t);
+        } else {
+            for (size_t k = 0; k < noverlay; k++) {
+                char key[4200];
+                const char *kp = restbl_key(overlays[k].name, key, sizeof key);
+                if (overlays[k].mod == shipped[s].mod) merged += restbl_take(out, t, &kp, 1);
+            }
+        }
+        restbl_free(t);
+    }
+    Overlay *served = NULL;
+    for (size_t k = 0; k < noverlay; k++) {
+        Overlay *o = &overlays[k];
+        if (o->index == gi) served = o;
+        if ((!o->mod && o->prio != 1) || o->index == gi) continue;
+        char key[4200];
+        restbl_key(o->name, key, sizeof key);
+        int mc = ends_with(o->name, ".mc");
+        PlatFile *f = open_read(o->path);
+        uint64_t now = mc ? o->size : content_size(f, 0, o->size, o->name);
+        if (f) plat_file_close(f);
+        uint32_t entry_size, want;
+        if (o->index != ADDED) {
+            if (!restbl_get(base, key, &entry_size)) continue;
+            Entry e = entry(o->index);
+            uint64_t was = mc ? e.size : content_size(image, e.offset, e.size, o->name);
+            want = restbl_grow(key, entry_size, was, now, mc);
+        } else {
+            want = restbl_estimate(key, mc ? now * 8 : now);
+            estimated += want != 0;
+        }
+        raised += want && restbl_raise(out, key, want);
+    }
+    int packs = 0, lines = 0, members = restbl_packs(out, base, &packs, &lines);
+    if (lines > 16) rt_log("RomFS: resource size table: %d more entries of pack members raised", lines - 16);
+    restbl_free(base);
+    if (!merged && !raised && !members && !served) {
+        restbl_free(out);
+        rt_log("RomFS: resource size table: the mods' files fit the game's entries (%.0f ms)", (now_s() - t0) * 1000);
+        return;
+    }
+    size_t rn = 0, zn = 0;
+    uint8_t *raw = restbl_write(out, &rn);
+    restbl_free(out);
+    size_t cap = raw ? ZSTD_compressBound(rn) : 0;
+    void *z = raw ? malloc(cap) : NULL;
+    if (z) zn = ZSTD_compress(z, cap, raw, rn, 3);
+    free(raw);
+    if (!z || ZSTD_isError(zn)) {
+        free(z);
+        rt_log("RomFS: cannot pack the merged resource size table; %s", keeps);
+        return;
+    }
+    if (serve_generated(restbl_rel, served, z, zn, "mods", "merged resource sizes", keeps))
+        rt_log("RomFS: resource size table: %d tables merged (%d entries), %d entries raised for mod files (%d "
+               "added files estimated), %d for members of %d mod packs, %.0f ms", tables, merged, raised, estimated,
+               members, packs, (now_s() - t0) * 1000);
 }
 
 static int overlay_order(const void *a, const void *b) {
@@ -321,13 +755,21 @@ static void added_init(void) {
 // The HeapDef table a bigger game resolution needs (resolution.c): its texture heap and that heap's parent grow. The
 // base is an overlay that replaces the table (a mod's heap sizes stay), else the RomFS original; the grown table is
 // written to <profile>/resolution/ and served in the base's place.
-#define HEAPDEF "System/HeapSize/Product.Nin_NX_NVN.HeapDef.byml.zs"
+#define HEAPDEF_NS2 "System/HeapSize/Product.Nin_Ounce_NVN2.HeapDef.byml.zs"
+#define HEAPDEF_NX  "System/HeapSize/Product.Nin_NX_NVN.HeapDef.byml.zs"
 static void heapdef_overlay(void) {
     if (!res_heap_extra_kib()) return;
-    uint64_t i = lower(HEAPDEF);
-    if (i >= file_count || strcmp(entry_name(entry(i)), HEAPDEF)) {
-        rt_log("RomFS: %s missing; the game keeps its own resolution", HEAPDEF);
-        return;
+    const char *heapdef_path = HEAPDEF_NS2;
+    const char *heapdef_name = "Product.Nin_Ounce_NVN2.HeapDef.byml.zs";
+    uint64_t i = lower(heapdef_path);
+    if (i >= file_count || strcmp(entry_name(entry(i)), heapdef_path)) {
+        heapdef_path = HEAPDEF_NX;
+        heapdef_name = "Product.Nin_NX_NVN.HeapDef.byml.zs";
+        i = lower(heapdef_path);
+        if (i >= file_count || strcmp(entry_name(entry(i)), heapdef_path)) {
+            rt_log("RomFS: %s missing; the game keeps its own resolution", heapdef_path);
+            return;
+        }
     }
     Overlay *base = NULL;
     for (size_t k = 0; k < noverlay; k++)
@@ -344,7 +786,7 @@ static void heapdef_overlay(void) {
     if (!ok) return;
     char dir[2100], file[2200];
     need(snprintf(dir, sizeof dir, "%s/resolution", rt_config()->profile) < (int)sizeof dir, "resolution path");
-    need(snprintf(file, sizeof file, "%s/Product.Nin_NX_NVN.HeapDef.byml.zs", dir) < (int)sizeof file, "resolution path");
+    need(snprintf(file, sizeof file, "%s/%s", dir, heapdef_name) < (int)sizeof file, "resolution path");
     plat_file_mkdir_p(dir);
     ok = plat_file_write(file, out, out_n);
     free(out);
@@ -368,7 +810,7 @@ static void heapdef_overlay(void) {
             overlays = realloc(overlays, overlay_cap * sizeof *overlays);
             need(overlays != NULL, "overlay table");
         }
-        char *rel = strdup(HEAPDEF);
+        char *rel = strdup(heapdef_path);
         need(rel != NULL, "overlay path copy");
         overlays[noverlay++] = (Overlay){i, out_n, copy, rel, id};
     }
@@ -412,7 +854,7 @@ static void overlay_init(void) {
     int want_xbox = !strcasecmp(cfg_value("TOTK_PAD_LAYOUT"), "xbox_prompts");
     if (!patches && want_xbox && xbox_prompts_ready) {
         xbox[strlen(xbox) - strlen("/manifest.tsv")] = 0;
-        xbox_prompts_active = overlay_load(xbox, 1);
+        xbox_prompts_active = overlay_load(xbox, 1, 0);
         if (xbox_prompts_active) rt_log("RomFS overlay: Xbox button prompts (%s)", xbox);
         else rt_log("RomFS overlay: %s failed its check (run the setup again); romfs-patches loads instead", xbox);
     } else if (want_xbox) {
@@ -426,9 +868,15 @@ static void overlay_init(void) {
         def[strlen(def) - strlen("/manifest.tsv")] = 0;
         patches = def;
     }
+    restbl_find();
     const char *dirs[2] = {patches, cfg_get("TOTK_ROMFS_MODS")};
     for (int i = 0; i < 2; i++)
-        if (dirs[i] && *dirs[i] && strcmp(dirs[i], "0")) overlay_load(dirs[i], 0);
+        if (dirs[i] && *dirs[i] && strcmp(dirs[i], "0")) overlay_load(dirs[i], 0, i);
+    mods_overlay_init();
+    restbl_collect();
+    overlay_contest();
+    mods_overlay_log();
+    restbl_overlay();
     heapdef_overlay();
     added_init();
     if (noverlay) qsort(overlays, noverlay, sizeof *overlays, overlay_order);

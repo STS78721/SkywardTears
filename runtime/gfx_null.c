@@ -71,6 +71,7 @@ static void null_replay(uint64_t handle) {
         case OP_END: return;
         case OP_WAIT_SYNC: break;   // fulfilled by submit preparation; never reread its source here
         case OP_FENCE_SYNC: break;   // fenced on submit in nvn_api_core.c
+        case OP_WAIT_EVENT: break;   // fulfilled by submit preparation
         case OP_SIGNAL_EVENT: {
             const p_signal_event *e = a;
             if (e->mode == NVN_EVENT_SIGNAL_MODE_ADD) __atomic_fetch_add(e->val, e->value, __ATOMIC_RELEASE);

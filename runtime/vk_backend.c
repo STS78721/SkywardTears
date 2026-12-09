@@ -25,15 +25,19 @@
 #include "cfg.h"
 #include "flight.h"
 #include "gfx.h"
+#include "game_profile.h"
 #include "host.h"
 #include "nvn_api.h"
 #include "vk.h"
+#include "vk_dlaa.h"
 #include "vk_exec.h"
+#include "vk_fg.h"
+#include "vk_xess.h"
 #include "platform/platform.h"
 
 #define WEAK __attribute__((weak))
 
-typedef struct { VkImage image; VkFormat format; int w, h, has_crop, crop[4]; uint64_t frame, at, queued, value; } PresentJob;
+typedef struct { VkImage image; VkFormat format; int w, h, has_crop, crop[4]; uint64_t frame, at, queued, value, pid; } PresentJob;
 
 static PlatMutex pl = PLAT_MUTEX_INIT;
 static PlatCond pcv = PLAT_COND_INIT;   // job queued, job taken, job submitted
@@ -47,6 +51,27 @@ static void wait_until(uint64_t at) {
     while (kern_now_ns() < at) plat_yield();
 }
 
+// Like wait_until, but returns 0 immediately if the next real frame has already arrived (pending != 0)
+// so Frame Generation sub-frame pacing can never stall the game thread.
+static int wait_until_or_pending(uint64_t at) {
+    plat_mutex_lock(&pl);
+    while (!pending) {
+        uint64_t now = kern_now_ns();
+        if (now >= at) break;
+        uint64_t rem = at - now;
+        if (rem > 1500000ull) {
+            plat_cond_wait_ns(&pcv, &pl, rem - 1000000ull);
+        } else {
+            plat_mutex_unlock(&pl);
+            plat_yield();
+            plat_mutex_lock(&pl);
+        }
+    }
+    int still_free = !pending;
+    plat_mutex_unlock(&pl);
+    return still_free;
+}
+
 // TOTK_PRESENT_HOLD: 1 holds the host present until the pacer's display time (back-edge pacing), 0 sends it once the
 // blit is submitted and leaves the pacing to nvnWindowAcquireTexture alone. Unset: 1 for TotK, 0 for Bananza. While
 // this thread holds frame N, the present of frame N+1 stays queued and every vk_present_drain waits for it. Bananza's
@@ -58,7 +83,9 @@ static int present_hold(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = cfg_get("TOTK_PRESENT_HOLD");
-        on = e && *e ? strcmp(e, "0") != 0 : rt_game_version != 0;   // 0: Bananza
+        const RtGameProfile *gp = game_profile();
+        int is_dkb = gp && gp->short_name && !strcmp(gp->short_name, "dkb");
+        on = e && *e ? strcmp(e, "0") != 0 : !is_dkb;
         rt_log("vk: the host present %s (TOTK_PRESENT_HOLD=%d)",
                on ? "waits for the pacer's display time" : "goes out once its blit is submitted", on);
     }
@@ -67,6 +94,7 @@ static int present_hold(void) {
 
 static void present_main(void *arg) {
     (void)arg;
+    perf_core_thread(PCORE_PRESENT);
     uint64_t last = 0, last_queued = 0;
     plat_mutex_lock(&pl);
     for (;;) {
@@ -77,6 +105,8 @@ static void present_main(void *arg) {
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
         if (flight_on) vk_thumbs_frame(j.frame);
+        vk_reflex_present_frame(j.pid);
+        vk_reflex_submit_frame(j.pid);
         vk_present_blit(j.image, VK_IMAGE_LAYOUT_GENERAL, j.format, j.w, j.h, j.has_crop ? j.crop : NULL);
         uint64_t f = vk_sync_submit(NULL, 0, 0); // no guest reports; this value only covers the blit
         if (j.value && f != j.value)
@@ -87,7 +117,23 @@ static void present_main(void *arg) {
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
         uint64_t t0 = kern_now_ns();
-        if (present_hold()) wait_until(j.at);
+        int fg_mult = vk_fg_active_multiplier();
+        if (fg_mult > 1 && vk_fg_history_ready()) {
+            double lim_hz = frame_step_limit_hz();
+            uint64_t period = (lim_hz >= 20.0 && lim_hz <= 240.0) ? (uint64_t)(1000000000.0 / lim_hz) : 16666667ull;
+            uint64_t t_target = (j.at && j.at > t0 && j.at <= t0 + period) ? j.at
+                              : (last && last + period > t0) ? (last + period) : t0;
+            uint64_t span = t_target > t0 ? (t_target - t0) : 0;
+            uint64_t step = span / (uint64_t)fg_mult;
+            for (int k = 1; k < fg_mult; k++) {
+                uint64_t t_k = t0 + step * (uint64_t)k;
+                if (!wait_until_or_pending(t_k)) break;
+                vk_present_fg_frame((float)k / (float)fg_mult);
+            }
+            wait_until_or_pending(t_target);
+        } else {
+            if (present_hold() && !vk_reflex_active()) wait_until(j.at);
+        }
         uint64_t t1 = kern_now_ns();
         vk_present_flip();
         // TOTK_TRACE=present: one line per present: the host present's interval, the interval of the game's present
@@ -116,9 +162,11 @@ void vk_present_drain(void) {
 // The present after the frame count: resolves the image and hands the blit to the present thread. queued: when the game
 // presented; value: the timeline value queued for this present (asynchronous replay), 0 for the next one (synchronous).
 static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uint64_t queued, uint64_t frame,
-                          uint64_t value) {
+                          uint64_t value, uint64_t pid) {
     static volatile int32_t n_skipped;
     vk_exec_frame_log(t, frame);
+    vk_dlaa_frame();
+    vk_xess_frame();
     vk_mem_census(frame);
     if (vk_dump_armed) vk_dump_present(frame);
     __atomic_store_n(&gfx_counters.validation_errors, (uint64_t)vk_validation_errors_total(), __ATOMIC_RELAXED);
@@ -134,7 +182,7 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
         return;
     }
     PresentJob j = {.image = img->image, .format = img->format, .w = (int)img->width, .h = (int)img->height, .frame = frame,
-                    .at = at_ns, .queued = queued, .value = value};
+                    .at = at_ns, .queued = queued, .value = value, .pid = pid};
     if (crop) {
         j.has_crop = 1;
         for (int i = 0; i < 4; i++) j.crop[i] = crop[i];
@@ -159,7 +207,7 @@ typedef struct { dpool_ref pool; int id, has_view; tex_t tex; view_t view; } Tex
 typedef struct { dpool_ref pool; int id; samp_par samp; } SampRegCopy;
 typedef struct {
     int kind, n, has_crop, crop[4];
-    uint64_t value, submit_no, at, queued, submitted_ticks;
+    uint64_t value, submit_no, at, queued, submitted_ticks, pid;
     uint64_t *h;
     VkUsnap *usnap;
     const tex_t *tex;   // RI_RELEASE: a copy the item owns (the game may reuse the object's memory)
@@ -220,6 +268,7 @@ static uint64_t submit_sync(const uint64_t *handles, int n, uint64_t submitted_t
 static void replay_main(void *arg) {
     (void)arg;
     perf_replay_thread();
+    perf_core_thread(PCORE_REPLAY);
     plat_mutex_lock(&rl);
     for (;;) {
         while (!rq_n) plat_cond_wait(&rcv, &rl);
@@ -232,6 +281,7 @@ static void replay_main(void *arg) {
         __atomic_store_n(&r_cur_kind, it.kind + 1, __ATOMIC_RELAXED);
         __atomic_store_n(&r_cur_val, it.value, __ATOMIC_RELAXED);
         if (it.kind == RI_SUBMIT) {
+            vk_reflex_submit_frame(it.pid);
             vk_usnap_install(it.usnap);
             uint64_t f = submit_sync(it.h, it.n, it.submitted_ticks);
             if (f != it.value)
@@ -255,7 +305,7 @@ static void replay_main(void *arg) {
             free(c);
         } else {
             uint64_t frame = __atomic_add_fetch(&gfx_counters.frames, 1, __ATOMIC_RELAXED);
-            present_image(it.tex, it.has_crop ? it.crop : NULL, it.at, it.queued, frame, it.value);
+            present_image(it.tex, it.has_crop ? it.crop : NULL, it.at, it.queued, frame, it.value, it.pid);
         }
         __atomic_store_n(&r_cur_kind, 0, __ATOMIC_RELAXED);
         plat_mutex_lock(&rl);
@@ -365,11 +415,13 @@ void gfx_exit_log(void) {
 }
 
 static void vk_be_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
+    static _Thread_local int pcore;   // the game's render thread: the one that presents
+    if (!pcore) pcore = 1, perf_core_thread(PCORE_RENDER);
     vk_sync_start();
     if (!gfx_replay_async()) {
         uint64_t frame = __atomic_add_fetch(&gfx_counters.frames, 1, __ATOMIC_RELAXED);
         perf_present(frame);   // before vk_exec_frame_log, which resets the frame's exec counts the flight recorder reads
-        present_image(t, crop, at_ns, kern_now_ns(), frame, 0);
+        present_image(t, crop, at_ns, kern_now_ns(), frame, 0, vk_reflex_frame());
         return;
     }
     // Frame bound: the replay thread handled the previous present before this one is queued.
@@ -385,7 +437,7 @@ static void vk_be_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     uint64_t frame = ++game_frames;
     perf_present(frame);
     if (frame % 1800 == 0) replay_log(frame, 0);
-    ReplayItem it = {.kind = RI_PRESENT, .tex = t, .at = at_ns, .queued = kern_now_ns()};
+    ReplayItem it = {.kind = RI_PRESENT, .tex = t, .at = at_ns, .queued = kern_now_ns(), .pid = vk_reflex_frame()};
     if (crop) {
         it.has_crop = 1;
         for (int i = 0; i < 4; i++) it.crop[i] = crop[i];
@@ -477,7 +529,8 @@ static void vk_be_program_release(const prog_t *p) { replay_drain(DR_PROG_RELEAS
 static uint64_t vk_be_submit(const uint64_t *handles, int n, uint64_t submitted_ticks) {
     if (!gfx_replay_async()) return submit_sync(handles, n, submitted_ticks);
     vk_sync_start();
-    ReplayItem it = {.kind = RI_SUBMIT, .n = n, .submit_no = nvn_submit_count(), .submitted_ticks = submitted_ticks};
+    ReplayItem it = {.kind = RI_SUBMIT, .n = n, .submit_no = nvn_submit_count(), .submitted_ticks = submitted_ticks,
+                     .pid = vk_reflex_frame()};
     if (n > 0) {
         it.h = malloc(sizeof *it.h * (size_t)n);
         if (!it.h) rt_fatal("vk: out of memory (replay queue)");
@@ -612,7 +665,9 @@ static int read_nowait(uint64_t addr, uint64_t size, uint64_t f) {
     static int on = -1;
     int enabled = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
     if (enabled < 0) {
-        enabled = !rt_game_version && cfg_bool("TOTK_NX2_READ_NOWAIT");
+        const RtGameProfile *gp = game_profile();
+        int is_dkb = gp && gp->short_name && !strcmp(gp->short_name, "dkb");
+        enabled = is_dkb && cfg_bool("TOTK_NX2_READ_NOWAIT");
         __atomic_store_n(&on, enabled, __ATOMIC_RELEASE);
     }
     if (!enabled || size > NOWAIT_MAX) return 0;
@@ -630,10 +685,25 @@ static int read_nowait(uint64_t addr, uint64_t size, uint64_t f) {
 }
 
 static void vk_be_guest_read(uint64_t addr, uint64_t size) {
-    // Always sync pending samples-passed reports in range (Orchid query-cache flush). Texture writeback may no-op
-    // when nothing is stale; occlusion counters still need the wait or the guest culls on a stale 0.
+    // Always sync pending samples-passed reports in range (Orchid query-cache flush) and any pending VRAM-mirror
+    // write-back (wb_merge / wbl / guarded-diff) into guest RAM before the CPU reads the range. Texture writeback may
+    // no-op when nothing is stale; occlusion counters and GPU-written storage buffers (e.g. TotK Hi-Z depth pyramid)
+    // still need the wait or the guest reads stale/in-flight bytes and culls visible geometry.
     vk_sync_start();
     vk_exec_oq_sync_range(addr, size);
+    uint64_t wbf = vk_mem_wb_fence(addr, size);
+    if (wbf && vk_sync_fence_done() < wbf) {
+        uint64_t t0 = kern_now_ns();
+        {
+            NVN_BLOCKING();
+            vk_sync_fence_wait(wbf, UINT64_MAX);
+        }
+        uint64_t d = kern_now_ns() - t0;
+        static volatile int32_t wb_wait_logged;
+        if (plat_inc32(&wb_wait_logged) <= 8)
+            rt_log("vk: guest_read waited %.2f ms for mirror write-back fence %llu on %#llx+%#llx",
+                   d / 1e6, (unsigned long long)wbf, (unsigned long long)addr, (unsigned long long)size);
+    }
     if (!vk_texture_cpu_stale(addr, size)) return;
     if (gfx_replay_async()) {
         uint64_t f = vk_texture_dirty_fence(addr, size);

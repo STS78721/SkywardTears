@@ -17,7 +17,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "amiibo.h"
 #include "cfg.h"
+#include "cheats.h"
 #include "flight.h"
 #include "fs.h"
 #include "gfx.h"
@@ -25,17 +27,26 @@
 #include "nvn_api.h"
 #include "ui/menu.h"
 #include "vk.h"
+#include "vk_fg.h"
 #include "platform/platform.h"
 
-#define FRAMES 2
+#define FRAMES 8
 #define MAX_IMAGES 16
 #define VSYNC_NS 1000000000ull
 #define VSYNC_HZ 60
 
 // ---- queue lock
 static PlatRMutex g_ql;
-void vk_queue_lock(void) { plat_rmutex_lock(&g_ql); }
-void vk_queue_unlock(void) { plat_rmutex_unlock(&g_ql); }
+static _Thread_local int ql_depth;
+void vk_queue_lock(void) {
+    if (!ql_depth) rec_queue_wait();
+    plat_rmutex_lock(&g_ql);
+    ql_depth++;
+}
+void vk_queue_unlock(void) {
+    ql_depth--;
+    plat_rmutex_unlock(&g_ql);
+}
 
 // ---- window state shared with the back end
 static VkSurfaceKHR g_surface;
@@ -58,11 +69,21 @@ void gfx_window_focus_changed(int in) {
 
 // The window was closed: the process ends with it, as in MNG, once a save Commit still running in the background is
 // done.
+static volatile int32_t g_restart;
+
+void gfx_window_request_restart(void) {
+    plat_xchg32(&g_restart, 1);
+    gfx_window_request_close();
+}
+
 void gfx_window_closed(void) {
-    rt_log("gfx: window closed; exiting");
+    int want_restart = plat_xchg32(&g_restart, 0);
+    rt_log("gfx: window closed; %s", want_restart ? "restarting" : "exiting");
     fs_save_flush();
+    playtime_save();
     vk_pipeline_save();
     prof_write();   // plat_exit runs no atexit handlers
+    if (want_restart && !plat_restart()) rt_log("gfx: plat_restart failed");
     plat_exit(0);
 }
 
@@ -118,6 +139,8 @@ static VkDeviceSize g_cap_size;
 static int g_cap_w, g_cap_h, g_cap_valid;
 static int g_flip_on;            // vk_present_blit submitted the blit of swapchain image g_flip_idx; vk_present_flip presents it
 static uint32_t g_flip_idx;
+static int g_fg_hist_ready;      // 1 when vk_fg_capture_record has >=2 valid real frames for optical-flow interpolation
+static int g_last_overlay;       // 1 when the last real frame drew the ImGui overlay (re-drawn on FG frames too)
 
 // ---- DKB_FLIGHT thumbnails (flight.c; g_pl): each present also blits the swapchain image down into slot frame % g_th_n
 // of a host-visible ring. A slot's tag names the frame it holds complete; recording a new frame clears the tag first,
@@ -260,11 +283,27 @@ static const char *g_present_got = "";   // the DKB_VK_PRESENT value of the mode
 static PFN_vkSetLatencySleepModeNV g_reflex_set_mode;
 static PFN_vkLatencySleepNV g_reflex_sleep;
 static PFN_vkSetLatencyMarkerNV g_reflex_marker;
+static PFN_vkGetLatencyTimingsNV g_reflex_timings;
 static VkSemaphore g_reflex_sem;
 static uint64_t g_reflex_val;
-static uint64_t g_reflex_present_id = 1;
+static uint64_t g_reflex_frame_next;            // the last ID handed out
+static uint64_t g_reflex_frame;                 // the frame the game simulates now
+static _Thread_local uint64_t t_reflex_submit;  // the frame whose work this thread submits; 0: g_reflex_frame
+static uint64_t g_blit_pid, g_flip_pid;         // the frame of the blit being made and of the present waiting (g_pl)
+static uint64_t g_last_pid;                     // the last present ID presented (g_pl): present IDs only go up
 static int g_reflex_mode = -1;   // 0=off, 1=on, 2=boost
 static uint32_t g_reflex_min_us = 1;
+
+static int reflex_mode_from_cfg(void) {
+    const char *v = cfg_value("TOTK_REFLEX");
+    int mode = 1;
+    if (!v || !strcmp(v, "off") || !strcmp(v, "0")) mode = 0;
+    else if (!strcmp(v, "boost") || !strcmp(v, "2")) mode = 2;
+    // AAA / NVIDIA Streamline standard: DLSS Frame Generation always enforces Reflex Low Latency (>= On).
+    const char *fg = cfg_value("TOTK_FG_MODE");
+    if (mode == 0 && fg && !strcmp(fg, "dlss_fg")) mode = 1;
+    return mode;
+}
 
 static void reflex_apply_locked(void) {
     VkCtx *c = vk_ctx();
@@ -279,13 +318,13 @@ static void reflex_apply_locked(void) {
         VkSemaphoreTypeCreateInfo st = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
                                         .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE, .initialValue = 0};
         VkSemaphoreCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &st};
-        vkCreateSemaphore(c->device, &si, NULL, &g_reflex_sem);
+        if (vkCreateSemaphore(c->device, &si, NULL, &g_reflex_sem) != VK_SUCCESS) return;
         g_reflex_val = 0;
     }
-    const char *m = cfg_value("DKB_REFLEX");
-    int mode = !strcmp(m, "boost") ? 2 : !strcmp(m, "on") ? 1 : 0;
-    double hz = frame_step_limit_hz();
-    uint32_t min_us = hz > 0 ? (uint32_t)(1000000.0 / hz + 0.5) : 0;
+    int mode = reflex_mode_from_cfg();
+    // Leave minimumIntervalUs = 0: the host pacer (vsync / TOTK_FPS_LIMIT) already enforces the frame-rate cap.
+    // Setting a non-zero Reflex interval fights our 60 Hz vsync cadence (16667 us vs 16666.7 us) and causes beat drops.
+    uint32_t min_us = 0;
     if (mode == g_reflex_mode && min_us == g_reflex_min_us) return;
     g_reflex_mode = mode;
     g_reflex_min_us = min_us;
@@ -300,48 +339,99 @@ static void reflex_apply_locked(void) {
            mode == 2 ? "ON + BOOST" : mode == 1 ? "ON" : "OFF", min_us, r == VK_SUCCESS ? "OK" : "ERR");
 }
 
-void vk_reflex_marker(int marker) {
+int vk_has_reflex(void) {
     VkCtx *c = vk_ctx();
-    if (!c || !c->has_nv_reflex || !g_reflex_marker || g_reflex_mode <= 0) return;
-    plat_rmutex_lock(&g_pl);
-    if (!g_sc) {
-        plat_rmutex_unlock(&g_pl);
-        return;
+    return c && c->has_nv_reflex;
+}
+
+int vk_reflex_active(void) { return vk_has_reflex() && __atomic_load_n(&g_reflex_mode, __ATOMIC_RELAXED) > 0; }
+
+#define LAT_RING 64
+#define LAT_EVERY 600
+static struct { uint64_t id, start_ns; } g_lat_start[LAT_RING];
+static struct { uint64_t n, ns, presents; } g_lat;
+
+uint64_t vk_reflex_frame_begin(void) {
+    uint64_t id = __atomic_add_fetch(&g_reflex_frame_next, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_reflex_frame, id, __ATOMIC_RELAXED);
+    if (rt_trace & RT_TRACE_PERF) g_lat_start[id % LAT_RING].start_ns = kern_now_ns(), g_lat_start[id % LAT_RING].id = id;
+    return id;
+}
+
+// g_pl held, after the present of frame pid
+static void latency_note(VkCtx *c, uint64_t pid) {
+    if (!(rt_trace & RT_TRACE_PERF) || !pid) return;
+    if (g_lat_start[pid % LAT_RING].id == pid) g_lat.n++, g_lat.ns += kern_now_ns() - g_lat_start[pid % LAT_RING].start_ns;
+    if (++g_lat.presents % LAT_EVERY) return;
+    char drv[200] = "";
+    if (g_reflex_mode > 0 && g_sc) {
+        if (!g_reflex_timings) g_reflex_timings = (PFN_vkGetLatencyTimingsNV)vkGetDeviceProcAddr(c->device, "vkGetLatencyTimingsNV");
+        static VkLatencyTimingsFrameReportNV rep[64];
+        VkGetLatencyMarkerInfoNV gi = {.sType = VK_STRUCTURE_TYPE_GET_LATENCY_MARKER_INFO_NV};
+        if (g_reflex_timings) {
+            g_reflex_timings(c->device, g_sc, &gi);
+            if (gi.timingCount > 64) gi.timingCount = 64;
+            for (uint32_t i = 0; i < gi.timingCount; i++)
+                rep[i] = (VkLatencyTimingsFrameReportNV){.sType = VK_STRUCTURE_TYPE_LATENCY_TIMINGS_FRAME_REPORT_NV};
+            gi.pTimings = rep;
+            if (gi.timingCount) g_reflex_timings(c->device, g_sc, &gi);
+            uint32_t full = 0;
+            double sum = 0;
+            for (uint32_t i = 0; i < gi.timingCount; i++) {
+                const VkLatencyTimingsFrameReportNV *r = &rep[i];
+                if (r->simStartTimeUs && r->simEndTimeUs && r->renderSubmitStartTimeUs && r->presentStartTimeUs &&
+                    r->gpuRenderEndTimeUs > r->simStartTimeUs)
+                    full++, sum += (double)(r->gpuRenderEndTimeUs - r->simStartTimeUs);
+            }
+            snprintf(drv, sizeof drv, "; driver reports: %u of %u frames with every marker, simulation start to GPU render "
+                     "end %.2f ms", full, gi.timingCount, full ? sum / full / 1000.0 : 0.0);
+        }
     }
-    uint64_t pid = __atomic_load_n(&g_reflex_present_id, __ATOMIC_RELAXED);
-    VkSetLatencyMarkerInfoNV mi = {
-        .sType = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV,
-        .presentID = pid,
-        .marker = (VkLatencyMarkerNV)marker
-    };
-    g_reflex_marker(c->device, g_sc, &mi);
+    rt_log("reflex: frame start to present %.2f ms over %llu frames (reflex %s)%s", g_lat.n ? g_lat.ns / 1e6 / g_lat.n : 0.0,
+           (unsigned long long)g_lat.n, g_reflex_mode == 2 ? "boost" : g_reflex_mode == 1 ? "on" : "off", drv);
+    g_lat.n = g_lat.ns = 0;
+}
+
+uint64_t vk_reflex_frame(void) { return __atomic_load_n(&g_reflex_frame, __ATOMIC_RELAXED); }
+
+void vk_reflex_submit_frame(uint64_t id) { t_reflex_submit = id; }
+
+uint64_t vk_reflex_submit_id(void) { return t_reflex_submit ? t_reflex_submit : vk_reflex_frame(); }
+
+void vk_reflex_present_frame(uint64_t id) {
+    if (!vk_has_reflex() && !(rt_trace & RT_TRACE_PERF)) return;
+    plat_rmutex_lock(&g_pl);
+    g_blit_pid = id;
     plat_rmutex_unlock(&g_pl);
 }
 
-int vk_has_reflex(void) {
+void vk_reflex_marker(int marker, uint64_t pid) {
     VkCtx *c = vk_ctx();
-    return c ? c->has_nv_reflex : 0;
-}
-
-uint64_t vk_reflex_current_present_id(void) {
-    return __atomic_load_n(&g_reflex_present_id, __ATOMIC_RELAXED);
+    if (!c || !c->has_nv_reflex || !g_reflex_marker || g_reflex_mode <= 0 || !g_sc || !pid) return;
+    plat_rmutex_lock(&g_pl);
+    if (g_sc && g_reflex_marker) {
+        VkSetLatencyMarkerInfoNV mi = {
+            .sType = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV,
+            .presentID = pid,
+            .marker = (VkLatencyMarkerNV)marker
+        };
+        g_reflex_marker(c->device, g_sc, &mi);
+    }
+    plat_rmutex_unlock(&g_pl);
 }
 
 void vk_reflex_sleep(void) {
     VkCtx *c = vk_ctx();
-    if (!c || !c->has_nv_reflex || !g_reflex_sleep || !g_reflex_sem || g_reflex_mode <= 0) return;
-    plat_rmutex_lock(&g_pl);
-    if (!g_sc) {
-        plat_rmutex_unlock(&g_pl);
-        return;
-    }
+    if (!c || !c->has_nv_reflex || !g_reflex_sleep || !g_reflex_sem || g_reflex_mode <= 0 || !g_sc) return;
     uint64_t val = __atomic_add_fetch(&g_reflex_val, 1, __ATOMIC_RELAXED);
     VkLatencySleepInfoNV si = {
         .sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV,
         .signalSemaphore = g_reflex_sem,
         .value = val
     };
-    VkResult r = g_reflex_sleep(c->device, g_sc, &si);
+    VkResult r = VK_ERROR_INITIALIZATION_FAILED;
+    plat_rmutex_lock(&g_pl);
+    if (g_sc) r = g_reflex_sleep(c->device, g_sc, &si);
     plat_rmutex_unlock(&g_pl);
     if (r == VK_SUCCESS) {
         VkSemaphoreWaitInfo wi = {
@@ -350,7 +440,7 @@ void vk_reflex_sleep(void) {
             .pSemaphores = &g_reflex_sem,
             .pValues = &val
         };
-        vkWaitSemaphores(c->device, &wi, 50000000ull);
+        vkWaitSemaphores(c->device, &wi, 100000000ull);
     }
 }
 
@@ -377,17 +467,14 @@ static uint64_t g_antilag_frame = 1;
 
 static void antilag_apply_locked(void) {
     VkCtx *c = vk_ctx();
-    if (!c) return;
-    if (c->has_amd_antilag && !g_antilag_update)
+    if (!c || !c->has_amd_antilag) return;
+    if (!g_antilag_update)
         g_antilag_update = (AntiLagUpdateFn)vkGetDeviceProcAddr(c->device, "vkAntiLagUpdateAMD");
-    int mode = !strcmp(cfg_value("DKB_ANTILAG2"), "on") ? 1 : 0;
+    int mode = !strcmp(cfg_value("TOTK_ANTILAG2"), "on") ? 1 : 0;
     if (mode == g_antilag_mode) return;
     g_antilag_mode = mode;
     vk_upscaler_log("ANTILAG2: AMD Anti-Lag 2 -> %s (VK_AMD_anti_lag=%s, GPU='%s')", mode ? "ON" : "OFF",
-                    c->has_amd_antilag && g_antilag_update ? "ENGAGED"
-                    : c->gpu_is_nvidia                     ? "PAIRED_WITH_NVIDIA_REFLEX"
-                                                           : "DRIVER_PACING",
-                    c->props.deviceName);
+                    g_antilag_update ? "ENGAGED" : "UNAVAILABLE", c->props.deviceName);
 }
 
 void vk_antilag_sleep(void) {
@@ -402,41 +489,63 @@ void vk_antilag_sleep(void) {
     g_antilag_update(c->device, &ad);
 }
 
-// ---- Hardware-Aware Frame Generation (Nodix Super Motion MSM-FG, FSR 3.1 FG, XeSS FG)
+// ---- GPU Optical-Flow Frame Generation (Compute Optical Flow / FSR 3 FG / DLSS FG / XeFG)
 static int g_fg_mult = 1;
 static char g_fg_logged[160];
 
 static void fg_apply_locked(void) {
     VkCtx *c = vk_ctx();
     if (!c) return;
-    const char *mode = cfg_value("DKB_FG_MODE");
-    const char *explicit_mode = cfg_get("DKB_FG_MODE");
-    const char *mult_s = cfg_value("DKB_FG_MULT");
+    const char *mode = cfg_value("TOTK_FG_MODE");
+    const char *explicit_mode = cfg_get("TOTK_FG_MODE");
+    const char *mult_s = cfg_value("TOTK_FG_MULT");
+    int prev_mult = __atomic_load_n(&g_fg_mult, __ATOMIC_RELAXED);
     if (!mode || !*mode || !strcmp(mode, "off")) {
-        const char *fg_en = (!explicit_mode || !*explicit_mode) ? cfg_value("DKB_FRAME_GEN") : NULL;
-        if ((!fg_en || !*fg_en) && (!explicit_mode || !*explicit_mode)) fg_en = cfg_value("TOTK_FRAME_GEN");
+        const char *fg_en = (!explicit_mode || !*explicit_mode) ? cfg_value("TOTK_FRAME_GEN") : NULL;
         if (fg_en && (!strcmp(fg_en, "1") || !strcmp(fg_en, "on"))) {
             mode = "msm_fg";
         } else {
             __atomic_store_n(&g_fg_mult, 1, __ATOMIC_RELAXED);
+            g_fg_hist_ready = 0;
+            vk_fg_reset_history();
             if (strcmp(g_fg_logged, "off")) {
                 snprintf(g_fg_logged, sizeof g_fg_logged, "off");
-                vk_upscaler_log("SUPER MOTION: OFF");
+                vk_upscaler_log("FG: Frame Generation -> OFF");
             }
+            if (prev_mult > 1 && g_sc && !strcmp(cfg_value("TOTK_VK_PRESENT"), "fifo"))
+                plat_xchg32(&g_dirty, 1);
             return;
         }
     }
-    const char *eff_mode = !strcmp(mode, "dlss_fg") ? "msm_fg" : mode;
-    int mult = !strcmp(mult_s, "6x") ? 6 : !strcmp(mult_s, "4x") ? 4 : !strcmp(mult_s, "3x") ? 3 : 2;
+    int mult = 2;
+    if (!strcmp(mult_s, "6x")) {
+        if (c->gpu_is_rtx50) {
+            mult = 6;
+        } else {
+            mult = 4;
+            vk_upscaler_log("FG: 6x Multi-Frame Generation requires RTX 50-series GPU; clamping to 4x on '%s'",
+                            c->props.deviceName);
+        }
+    } else if (!strcmp(mult_s, "4x")) {
+        mult = 4;
+    } else if (!strcmp(mult_s, "3x")) {
+        mult = 3;
+    }
     __atomic_store_n(&g_fg_mult, mult, __ATOMIC_RELAXED);
+    // Avoid FIFO capping total presents to 60 Hz (which would halve the game's render rate when FG is on).
+    if (g_sc && !strcmp(gfx_window_present_mode(), "fifo")) {
+        double hz = gfx_window_refresh_hz();
+        if (hz <= 1.0 || hz < 60.0 * mult - 5.0) plat_xchg32(&g_dirty, 1);
+    }
     char sig[160];
-    snprintf(sig, sizeof sig, "%s|%d", eff_mode, mult);
+    snprintf(sig, sizeof sig, "%s|%d", mode, mult);
     if (strcmp(sig, g_fg_logged)) {
         snprintf(g_fg_logged, sizeof g_fg_logged, "%s", sig);
-        const char *mname = !strcmp(eff_mode, "xefg") ? "Intel XeSS Frame Generation"
-                          : !strcmp(eff_mode, "fsr3_fg") ? "AMD FidelityFX FSR 3.1 Frame Generation"
-                          : "Nodix Super Motion (SMFG 1.3 Compute)";
-        vk_upscaler_log("SUPER MOTION: ENGAGED -> %s | Multiplier=%dx (%d generated frame(s) per render) | GPU='%s'",
+        const char *mname = !strcmp(mode, "xefg") ? "Intel XeFG (GPU Optical Flow)"
+                          : !strcmp(mode, "fsr3_fg") || !strcmp(mode, "fsr4_fg") ? "AMD FSR 3 FG (GPU Optical Flow)"
+                          : !strcmp(mode, "dlss_fg") ? "NVIDIA DLSS FG (GPU Optical Flow)"
+                          : "Compute Optical-Flow FG";
+        vk_upscaler_log("FG: Frame Generation -> %s | Multiplier=%dx (%d interpolated frame(s) per render) | GPU='%s'",
                         mname, mult, mult - 1, c->props.deviceName);
     }
 }
@@ -446,10 +555,17 @@ int vk_fg_active_multiplier(void) {
     return m > 1 ? m : 1;
 }
 
+int vk_fg_history_ready(void) { return __atomic_load_n(&g_fg_hist_ready, __ATOMIC_RELAXED); }
+
 static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {
-    const char *e = cfg_value("DKB_VK_PRESENT");
+    const char *e = cfg_value("TOTK_VK_PRESENT");
     VkPresentModeKHR want = !strcmp(e, "mailbox") ? VK_PRESENT_MODE_MAILBOX_KHR
                           : !strcmp(e, "immediate") ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
+    int fg_mult = vk_fg_active_multiplier();
+    if (fg_mult > 1 && want == VK_PRESENT_MODE_FIFO_KHR) {
+        double hz = gfx_window_refresh_hz();
+        if (hz <= 1.0 || hz < 60.0 * fg_mult - 5.0) want = VK_PRESENT_MODE_MAILBOX_KHR;
+    }
     uint32_t n = 0;
     vkGetPhysicalDeviceSurfacePresentModesKHR(pd, g_surface, &n, NULL);
     VkPresentModeKHR m[16];
@@ -475,25 +591,27 @@ static void flip_locked(void) {
     if (!g_flip_on) return;
     g_flip_on = 0;
     if (!g_sc) return;
-    vk_reflex_marker(4);   //VK_LATENCY_MARKER_PRESENT_START_NV
-    uint64_t cur_pid = __atomic_load_n(&g_reflex_present_id, __ATOMIC_RELAXED);
-    VkPresentIdKHR pid_khr = {
-        .sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR,
-        .pNext = NULL,
-        .swapchainCount = 1,
-        .pPresentIds = &cur_pid
-    };
     VkCtx *c = vk_ctx();
+    uint64_t pid = 0;
+    VkPresentIdKHR pid_info = {0};
+    if (c && c->has_nv_reflex) {
+        pid = g_flip_pid > g_last_pid ? g_flip_pid : g_last_pid + 1;
+        g_last_pid = pid;
+        pid_info.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR;
+        pid_info.swapchainCount = 1;
+        pid_info.pPresentIds = &pid;
+        vk_reflex_marker(4, pid);   // VK_LATENCY_MARKER_PRESENT_START_NV
+    }
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-                           .pNext = (c && c->has_nv_reflex) ? &pid_khr : NULL,
+                           .pNext = (c && c->has_nv_reflex) ? &pid_info : NULL,
                            .waitSemaphoreCount = 1,
                            .pWaitSemaphores = &g_render_done[g_flip_idx], .swapchainCount = 1, .pSwapchains = &g_sc,
                            .pImageIndices = &g_flip_idx};
     vk_queue_lock();
-    VkResult r = vkQueuePresentKHR(vk_ctx()->gfx_queue, &pi);
+    VkResult r = vkQueuePresentKHR(c->gfx_queue, &pi);
     vk_queue_unlock();
-    vk_reflex_marker(5);   //VK_LATENCY_MARKER_PRESENT_END_NV
-    __atomic_add_fetch(&g_reflex_present_id, 1, __ATOMIC_RELAXED);
+    if (c && c->has_nv_reflex) vk_reflex_marker(5, pid);   // VK_LATENCY_MARKER_PRESENT_END_NV
+    if (c) latency_note(c, pid ? pid : g_flip_pid);
     vk_device_fault_report(r);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
 }
@@ -532,14 +650,21 @@ static int create_swapchain(void) {
     for (uint32_t i = 0; i < nf && !found; i++)
         if (fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; found = 1; }
     uint32_t count = caps.minImageCount + 1;
+    if (count < 4) count = 4;   // headroom for simultaneous real + interpolated FrameGen swapchain image
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;
 
     vk_queue_lock();
     vkDeviceWaitIdle(c->device);
     VkSwapchainKHR old = g_sc;
+    VkSwapchainLatencyCreateInfoNV sci = {
+        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV,
+        .latencyModeEnable = VK_TRUE
+    };
     VkSwapchainCreateInfoKHR ci = {
-        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = g_surface, .minImageCount = count,
+        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+        .pNext = c->has_nv_reflex ? &sci : NULL,
+        .surface = g_surface, .minImageCount = count,
         .imageFormat = sf.format, .imageColorSpace = sf.colorSpace, .imageExtent = ext, .imageArrayLayers = 1,
         .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,   // every surface supports it (the menu overlay draws into it)
@@ -572,7 +697,16 @@ static int create_swapchain(void) {
         if (vkCreateImageView(c->device, &vi, NULL, &g_sc_view[i]) != VK_SUCCESS) g_sc_view[i] = VK_NULL_HANDLE;
     }
     free_capture();
+    g_fg_hist_ready = 0;
+    vk_fg_reset_history();
     vk_queue_unlock();
+    // Reflex low-latency state belongs to the swapchain: re-apply on every newly created swapchain.
+    g_reflex_mode = -1;
+    g_antilag_mode = -1;
+    g_fg_logged[0] = 0;
+    reflex_apply_locked();
+    antilag_apply_locked();
+    fg_apply_locked();
     plat_xchg32(&g_dirty, 0);
     return 1;
 }
@@ -808,8 +942,11 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     const char *menu_shot = NULL;
     MenuTarget mt = {c->instance, c->phys, c->device, c->gfx_family, c->gfx_queue, g_sc_fmt, g_sc_ext.width,
                      g_sc_ext.height, cw, ch, g_scaler};
+    uint64_t pres_frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    amiibo_tick();
+    cheats_frame(pres_frame);
     int overlay = g_sc_view[idx] &&
-                  menu_overlay_frame(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), &mt, &menu_shot);
+                  menu_overlay_frame(pres_frame, &mt, &menu_shot);
     int cap = (g_capture || menu_shot) && ensure_capture_buffer();
     int thumb = g_th_n && ensure_thumbs();
 
@@ -846,10 +983,10 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     VkImage psrc = graded ? graded : src;
     VkFormat pfmt = graded ? VK_FORMAT_R16G16B16A16_SFLOAT : fmt;
     const int *prect = graded ? grect : rect;
-    // SMRS / FSR (DKB_UPSCALER) when the picture's rectangle is larger than the crop; else the bilinear blit
-    const char *cfg_upscaler = cfg_value("DKB_UPSCALER");
+    // AMD FSR 1.0 (EASU + RCAS) strictly for FSR modes; vendor upscalers (DLSS, XeSS) never run FSR/RCAS sharpening.
+    const char *cfg_upscaler = cfg_value("TOTK_UPSCALER");
     int upscaler_done = 0;
-    if (general && (!strcmp(cfg_upscaler, "smrs") || !strcmp(cfg_upscaler, "fsr"))) {
+    if (general && (!strcmp(cfg_upscaler, "smrs") || !strcmp(cfg_upscaler, "fsr") || !strcmp(cfg_upscaler, "fsr4"))) {
         upscaler_done = vk_fsr_record(cb, slot, psrc, pfmt, graded ? cw : w, graded ? ch : h, prect, dst, to);
     }
     g_scaler = upscaler_done ? 2 : cw != to[2] || ch != to[3];
@@ -871,6 +1008,20 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     VkImageLayout last = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     VkPipelineStageFlags2 last_stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
     VkAccessFlags2 last_write = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    // Capture clean game picture (before ImGui overlay) into GPU optical-flow FG history when Frame Generation is active.
+    if (vk_fg_active_multiplier() > 1) {
+        sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, last_stage, last_write,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        int ready = vk_fg_capture_record(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                         g_sc_ext.width, g_sc_ext.height);
+        __atomic_store_n(&g_fg_hist_ready, ready, __ATOMIC_RELAXED);
+        last = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        last_stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        last_write = 0;
+    } else {
+        __atomic_store_n(&g_fg_hist_ready, 0, __ATOMIC_RELAXED);
+    }
+    g_last_overlay = overlay;
     if (overlay) {
         sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, last_stage, last_write,
                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -926,6 +1077,7 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         g_ts_on[slot] = (uint8_t)timed;
         g_flip_on = 1;
         g_flip_idx = idx;
+        g_flip_pid = g_blit_pid;
         if (!defer) flip_locked();
     } else {
         vk_device_fault_report(r);
@@ -958,6 +1110,103 @@ void vk_present_flip(void) {
     plat_rmutex_unlock(&g_pl);
 }
 
+// Synthesises and immediately presents an optical-flow interpolated frame at alpha in (0, 1) while real frame N
+// stays queued in g_flip_idx (presented afterwards by vk_present_flip).
+int vk_present_fg_frame(float alpha) {
+    VkCtx *c = vk_ctx();
+    if (!c) return 0;
+    int ok = 0;
+    plat_rmutex_lock(&g_pl);
+    if (!g_sc || wsys_minimized() || plat_cas32(&g_dirty, 0, 0) || !g_fg_hist_ready || g_sc_n < 3) goto out;
+
+    unsigned slot = g_frame % FRAMES;
+    if (vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 1000000000ull) != VK_SUCCESS) goto out;
+    uint64_t tv[2];
+    if (g_ts_on[slot] && vkGetQueryPoolResults(c->device, g_ts_pool, 2 * slot, 2, sizeof tv, tv, sizeof tv[0],
+                                               VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && tv[1] >= tv[0])
+        perf_present_gpu((uint64_t)((double)(tv[1] - tv[0]) * g_ts_period));
+    g_ts_on[slot] = 0;
+
+    uint32_t idx = 0;
+    VkResult r = vkAcquireNextImageKHR(c->device, g_sc, 50000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
+    vk_device_fault_report(r);
+    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) goto out;
+
+    vkResetFences(c->device, 1, &g_fence[slot]);
+    if (g_th_pending[slot]) {
+        g_th_tag[g_th_pending[slot] % (uint64_t)g_th_n] = g_th_pending[slot];
+        g_th_pending[slot] = 0;
+    }
+
+    VkCommandBuffer cb = g_cb[slot];
+    vkResetCommandBuffer(cb, 0);
+    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                   .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    vkBeginCommandBuffer(cb, &bi);
+    VkImage dst = g_sc_img[idx];
+    sync_barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
+                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    ok = vk_fg_interp_record(cb, alpha, dst, g_sc_ext.width, g_sc_ext.height);
+    if (!ok) {
+        VkClearColorValue black = {.float32 = {0, 0, 0, 1}};
+        VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+    }
+    VkImageLayout last = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    VkPipelineStageFlags2 last_stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    VkAccessFlags2 last_write = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    if (g_last_overlay && g_sc_view[idx]) {
+        sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, last_stage, last_write,
+                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                     VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = g_sc_view[idx],
+                                        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+        VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, g_sc_ext}, .layerCount = 1,
+                              .colorAttachmentCount = 1, .pColorAttachments = &ca};
+        vkCmdBeginRendering(cb, &ri);
+        menu_overlay_draw(cb);
+        vkCmdEndRendering(cb);
+        last = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        last_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        last_write = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    }
+    sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, last_stage, last_write, VK_PIPELINE_STAGE_2_NONE, 0);
+    vkEndCommandBuffer(cb);
+
+    VkSemaphoreSubmitInfo wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_acquire[slot],
+                                  .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT};
+    VkSemaphoreSubmitInfo sig = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_render_done[idx],
+                                 .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+    VkCommandBufferSubmitInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb};
+    VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = 1, .pWaitSemaphoreInfos = &wait,
+                        .commandBufferInfoCount = 1, .pCommandBufferInfos = &cbi, .signalSemaphoreInfoCount = 1,
+                        .pSignalSemaphoreInfos = &sig};
+    vk_queue_lock();
+    r = vkQueueSubmit2(c->gfx_queue, 1, &si, g_fence[slot]);
+    vk_queue_unlock();
+    if (r == VK_SUCCESS) {
+        VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+                               .waitSemaphoreCount = 1, .pWaitSemaphores = &g_render_done[idx],
+                               .swapchainCount = 1, .pSwapchains = &g_sc, .pImageIndices = &idx};
+        vk_queue_lock();
+        VkResult pr = vkQueuePresentKHR(c->gfx_queue, &pi);
+        vk_queue_unlock();
+        vk_device_fault_report(pr);
+        if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
+        if (ok) vk_fg_note_generated();
+    } else {
+        vk_device_fault_report(r);
+        ok = 0;
+    }
+    g_frame++;
+out:
+    plat_rmutex_unlock(&g_pl);
+    return ok;
+}
+
 void gfx_window_resize(int cw, int chh) {
     gfx_window_start();
     wsys_resize(cw, chh);
@@ -976,8 +1225,11 @@ void gfx_window_release_vk(void) {
         vk_queue_unlock();
         g_flip_on = 0;   // its blit is done (device idle); the swapchain goes away unpresented
         menu_vk_release();
+        vk_fg_release();
         vk_fsr_release();
         vk_color_release();
+        g_fg_hist_ready = 0;
+        g_last_overlay = 0;
         free_capture();
         free_thumbs();
         for (int i = 0; i < FRAMES; i++) {

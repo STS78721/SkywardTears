@@ -1,0 +1,2 @@
+# The Legend of Zelda: Tears of the Kingdom - Switch 2 Edition (0400F2C0115B6001 v1.4.3) code patches
+# Clean bringup baseline — add patches only when verified needed.

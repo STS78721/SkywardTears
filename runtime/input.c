@@ -308,9 +308,38 @@ static float stick_dead_get(void) {
     return stick_dead;
 }
 
-// One gamepad stick through the dead zone; SDL's Y grows downwards, the Switch's upwards.
-static void stick(SDL_GamepadAxis ax, SDL_GamepadAxis ay, float dead, int32_t out[2]) {
+static float lstick_sens = -1.f, rstick_sens = -1.f;
+static unsigned stick_sens_seen;
+
+static void stick_sens_get(float *l_out, float *r_out) {
+    unsigned ver = cfg_version();
+    if (lstick_sens < 0.f || ver != stick_sens_seen) {
+        stick_sens_seen = ver;
+        double lv = cfg_double("TOTK_LSTICK_SENS");
+        double rv = cfg_double("TOTK_RSTICK_SENS");
+        lstick_sens = (float)(lv < 25 ? 25 : lv > 200 ? 200 : lv) / 100.f;
+        rstick_sens = (float)(rv < 25 ? 25 : rv > 300 ? 300 : rv) / 100.f;
+    }
+    *l_out = lstick_sens;
+    *r_out = rstick_sens;
+}
+
+// One gamepad stick through the dead zone and radial speed multiplier; SDL's Y grows downwards, the Switch's upwards.
+static void stick(SDL_GamepadAxis ax, SDL_GamepadAxis ay, float dead, float sens, int32_t out[2]) {
     input_pad_stick(SDL_GetGamepadAxis(pad, ax), -(int32_t)SDL_GetGamepadAxis(pad, ay), dead, out);
+    if (sens != 1.0f && (out[0] || out[1])) {
+        float x = (float)out[0], y = (float)out[1];
+        float len = hypotf(x, y);
+        if (len > 0.0f) {
+            float nlen = len * sens;
+            if (nlen > (float)STICK_MAX) nlen = (float)STICK_MAX;
+            float k = nlen / len;
+            int32_t sx = (int32_t)lroundf(x * k);
+            int32_t sy = (int32_t)lroundf(y * k);
+            out[0] = sx < -STICK_MAX ? -STICK_MAX : sx > STICK_MAX ? STICK_MAX : sx;
+            out[1] = sy < -STICK_MAX ? -STICK_MAX : sy > STICK_MAX ? STICK_MAX : sy;
+        }
+    }
 }
 
 // Open the first gamepad when none is open or the open one went away; logs once per change.
@@ -459,8 +488,10 @@ static int pad_read(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
     if (!pad_physical(pd)) return 0;
     *b |= input_map_pad_buttons(pd, pad_layout_get());
     float dead = stick_dead_get();
-    stick(SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, dead, sl);
-    stick(SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, dead, sr);
+    float lsens = 1.0f, rsens = 1.0f;
+    stick_sens_get(&lsens, &rsens);
+    stick(SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, dead, lsens, sl);
+    stick(SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, dead, rsens, sr);
     return 1;
 }
 
@@ -501,7 +532,7 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
     rec_apply(b, sl, sr);
     // Minus and Plus held together (gamepad or keys), or PS4/DualSense touchpad click, open or close the menu
     static int combo_held, touchpad_held;
-    int tp = (state == 1 && pad && SDL_GamepadConnected(pad))
+    int tp = (state == 1 && pad && SDL_GamepadConnected(pad) && cfg_bool("NS2_TOUCHPAD_MENU"))
                ? SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_TOUCHPAD) : 0;
     int tp_edge = tp && !touchpad_held;
     touchpad_held = tp;

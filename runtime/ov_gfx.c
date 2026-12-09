@@ -204,6 +204,7 @@ HOST_OVERRIDE("_ZN2nn3vi239SetLayerNextHdrAdjustableBezierMetadataEPNS0_9LayerTy
 HOST_OVERRIDE("_ZN2nn3vi241ClearLayerNextHdrAdjustableBezierMetadataEPNS0_9LayerTypeE", ov_vi_accept);
 HOST_OVERRIDE("_ZN2nn2gs3sdk46SetNativeWindowNextHdrAdjustableBezierMetadataEPvfff", ov_vi_accept);
 HOST_OVERRIDE("_ZN2nn2gs3sdk48ClearNativeWindowNextHdrAdjustableBezierMetadataEPv", ov_vi_accept);
+HOST_OVERRIDE("_ZN2nn2gs3sdk26SetGraphicsFrameLengthModeENS1_23GraphicsFrameLengthModeE", ov_vi_accept);
 
 // void *nvnBootstrapLoader(const char *name): the first NVN call
 static void ov_nvn_bootstrap(Cpu *c) {

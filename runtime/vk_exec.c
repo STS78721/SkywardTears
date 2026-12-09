@@ -28,6 +28,8 @@
 #include "tex.h"
 #include "vk.h"
 #include "vk_exec.h"
+#include "vk_dlaa.h"
+#include "vk_xess.h"
 
 #define WEAK __attribute__((weak))
 #define CALL_DEPTH 8
@@ -356,6 +358,7 @@ static void resolve_target(const tex_t *t, const view_t *v, int has_v, int depth
     }
     o->image = img->image;
     o->img = img;
+    o->scale = img->scale ? img->scale : 1;
     o->format = fmt;
     o->view_type = layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
     o->aspect = depth_slot ? img->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
@@ -391,7 +394,8 @@ static void resolve_rt(VkExec *ex) {
     ex->rt_resolved = 1;
     const p_set_rt *r = &ex->rt;
     int n = r->n < 0 ? 0 : r->n > 8 ? 8 : r->n;
-    uint32_t w = UINT32_MAX, h = UINT32_MAX, layers = UINT32_MAX, samples = 0;
+    uint32_t w = UINT32_MAX, h = UINT32_MAX, layers = UINT32_MAX, samples = 0, scale = 1;
+    uint32_t prev_scale = ex->pass_scale;
     int last_color = 0;
     for (int i = 0; i < 8; i++) {
         VkExecTarget *t = &ex->color[i];
@@ -404,6 +408,7 @@ static void resolve_rt(VkExec *ex) {
         if (t->height < h) h = t->height;
         if (t->layers < layers) layers = t->layers;
         if (!samples) samples = t->samples;
+        if (t->scale > scale) scale = t->scale;
     }
     VkExecTarget *d = &ex->depth;
     resolve_target(r->depth, &r->dview, r->has_dview, 1, d);
@@ -415,6 +420,7 @@ static void resolve_rt(VkExec *ex) {
         if (d->height < h) h = d->height;
         if (d->layers < layers) layers = d->layers;
         if (!samples) samples = d->samples;
+        if (d->scale > scale) scale = d->scale;
     }
     ex->pass_noatt = w == UINT32_MAX;
     if (ex->pass_noatt) {
@@ -426,10 +432,12 @@ static void resolve_rt(VkExec *ex) {
                              ex->vp[0][1], ex->vp[0][2], ex->vp[0][3]);
     }
     ex->pass_w = w, ex->pass_h = h, ex->pass_layers = layers;
+    ex->pass_scale = ex->pass_noatt ? 1 : scale;
     ex->pass_ncolor = (uint32_t)last_color;
     ex->pass_samples = samples ? samples : 1;
     ex->pipe.samples = (uint8_t)ex->pass_samples;
     ex->dirty |= VK_EXEC_DIRTY_DEPTH_BIAS;
+    if (ex->pass_scale != prev_scale) ex->dirty |= VK_EXEC_DIRTY_VIEWPORT | VK_EXEC_DIRTY_SCISSOR;
 }
 
 // The attachment view of a target. A registered texture's view lives as long as its image (vk_exec_target_view); any
@@ -474,30 +482,50 @@ static void free_views(void *arg) {   // completion thread, once the submission 
 // The presented frame (gfx_counters.frames + 1; 0: never) each target subresource was last rendered into, and the one
 // before. prepare_draw lets a draw into a target the previous frame did not render (a one-shot draw: a volume or LUT
 // generated once) wait for its shaders and pipeline instead of skipping it. Per subresource, not per image: a volume
-// may be generated a few slices per frame. Direct-mapped: a slot another subresource took reads as not rendered, so a
-// collision makes a draw wait rather than skip.
+// may be generated a few slices per frame. TFR_WAYS-way sets: a new subresource takes the way rendered longest ago, so
+// the targets a frame renders keep their entries instead of colliding with transient targets and stalling 50-400 ms.
+#define TFR_SETS 512
+#define TFR_WAYS 8
 typedef struct { VkImage image; uint32_t level, layer; uint64_t last, prev; } TargetFrames;
-static TargetFrames tfr[1024];
+static TargetFrames tfr[TFR_SETS][TFR_WAYS];
+static PlatMutex tfr_lock = PLAT_MUTEX_INIT;
 
-static TargetFrames *tfr_slot(const VkExecTarget *t) {
+static TargetFrames *tfr_set(const VkExecTarget *t) {
     uint64_t h = ((uint64_t)(uintptr_t)t->image ^ (uint64_t)t->level << 56 ^ (uint64_t)t->base_layer << 40) *
                  0x9E3779B97F4A7C15ull;
-    return &tfr[h >> 54];
+    return tfr[h >> 55];
 }
 
 static int tfr_match(const TargetFrames *e, const VkExecTarget *t) {
     return e->image == t->image && e->level == t->level && e->layer == t->base_layer;
 }
 
+static TargetFrames *tfr_find(const VkExecTarget *t) {
+    TargetFrames *s = tfr_set(t);
+    for (int i = 0; i < TFR_WAYS; i++)
+        if (tfr_match(&s[i], t)) return &s[i];
+    return NULL;
+}
+
 static void tfr_note(const VkExecTarget *t, uint64_t stamp) {
-    TargetFrames *e = tfr_slot(t);
-    if (!tfr_match(e, t)) *e = (TargetFrames){t->image, t->level, t->base_layer, 0, 0};
+    plat_mutex_lock(&tfr_lock);
+    TargetFrames *e = tfr_find(t);
+    if (!e) {
+        e = tfr_set(t);
+        for (int i = 1; i < TFR_WAYS; i++)
+            if (e[i].last < e->last) e = &e[i];
+        *e = (TargetFrames){t->image, t->level, t->base_layer, 0, 0};
+    }
     if (e->last != stamp) e->prev = e->last, e->last = stamp;
+    plat_mutex_unlock(&tfr_lock);
 }
 
 static int tfr_recent(const VkExecTarget *t, uint64_t stamp) {
-    const TargetFrames *e = tfr_slot(t);
-    return tfr_match(e, t) && (e->last == stamp ? e->prev : e->last) == stamp - 1;
+    plat_mutex_lock(&tfr_lock);
+    const TargetFrames *e = tfr_find(t);
+    int r = e && (e->last == stamp ? e->prev : e->last) == stamp - 1;
+    plat_mutex_unlock(&tfr_lock);
+    return r;
 }
 
 int vk_exec_targets_recent(VkExec *ex, int any) {
@@ -523,11 +551,13 @@ void vk_exec_targets_describe(VkExec *ex, char *buf, size_t cap) {
     for (int i = 0; i < 9 && n < cap; i++) {
         const VkExecTarget *t = i < 8 ? &ex->color[i] : &ex->depth;
         if (!t->image) continue;
-        const TargetFrames *e = tfr_slot(t);
-        int m = tfr_match(e, t);
+        plat_mutex_lock(&tfr_lock);
+        const TargetFrames *e = tfr_find(t);
+        uint64_t last = e ? e->last : 0, prev = e ? e->prev : 0;
+        plat_mutex_unlock(&tfr_lock);
         int w = snprintf(buf + n, cap - n, "%s%c%d fmt %d %ux%u L%u seen %llu/%llu", n ? "; " : "", i < 8 ? 'c' : 'd',
                          i < 8 ? i : 0, (int)t->format, t->width, t->height, t->base_layer,
-                         (unsigned long long)(m ? e->last : 0), (unsigned long long)(m ? e->prev : 0));
+                         (unsigned long long)last, (unsigned long long)prev);
         if (w < 0) break;
         n += (size_t)w;
     }
@@ -668,13 +698,17 @@ static int mtf_unowned_shadow_needs_clear(const VkExec *ex, const VkExecTarget *
 void vk_exec_pass_begin(VkExec *ex) {
     if (ex->in_pass) return;
     resolve_rt(ex);
+    if (vk_dlaa_pass(ex)) pend_clear.mask &= ~1u;
+    vk_xess_pass(ex);
     uint32_t pcm = pend_clear.mask;
     pend_clear.mask = 0;
     // A private depth-only target the game never clears (MTF sun maps 7168 and 1024) still holds 0 from an
     // older init, or last frame's depths. LESS writes then fail against 0, and the GREATER sample of that
     // empty map leaves the court without silhouettes. Clear to the far of the depth range at most once per
     // frame/layer so multi-pass or split shadow rendering does not wipe earlier passes.
-    int private_auto = ex->pass_ncolor == 0 && !ex->pass_cleared && depth_needs_auto_clear(&ex->depth);
+    const RtGameProfile *gp = game_profile();
+    int is_mtf = gp && gp->short_name && !strcmp(gp->short_name, "mtf");
+    int private_auto = is_mtf && ex->pass_ncolor == 0 && !ex->pass_cleared && depth_needs_auto_clear(&ex->depth);
     int shadow_init = !ex->pass_cleared && mtf_unowned_shadow_needs_clear(ex, &ex->depth);
     if (private_auto || shadow_init) {
         float zfar = ex->depth_range[0] <= ex->depth_range[1] ? ex->depth_range[1] : ex->depth_range[0];
@@ -831,8 +865,9 @@ VkBuffer vk_exec_inline_buffer(VkDeviceSize size) {
 VkRect2D vk_exec_scissor(const VkExec *ex) {
     int64_t w = ex->pass_w, h = ex->pass_h;
     if (!ex->has_scissor) return (VkRect2D){{0, 0}, {(uint32_t)w, (uint32_t)h}};
-    int64_t x0 = ex->scissor.x, y0 = ex->scissor.y;
-    int64_t x1 = x0 + ex->scissor.w, y1 = y0 + ex->scissor.h;
+    int64_t k = ex->pass_scale > 1 ? (int64_t)ex->pass_scale : 1;
+    int64_t x0 = (int64_t)ex->scissor.x * k, y0 = (int64_t)ex->scissor.y * k;
+    int64_t x1 = x0 + (int64_t)ex->scissor.w * k, y1 = y0 + (int64_t)ex->scissor.h * k;
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > w) x1 = w;
@@ -851,7 +886,8 @@ static int whole_target(const VkExec *ex, const VkExecTarget *t) {
     if (ex->in_pass || t->is3d || t->blocks || t->width != ex->pass_w || t->height != ex->pass_h) return 0;
     if (!ex->has_scissor) return 1;
     const p_scissor *s = &ex->scissor;
-    return s->x <= 0 && s->y <= 0 && (int64_t)s->x + s->w >= t->width && (int64_t)s->y + s->h >= t->height;
+    int64_t k = ex->pass_scale > 1 ? (int64_t)ex->pass_scale : 1;
+    return s->x <= 0 && s->y <= 0 && ((int64_t)s->x + s->w) * k >= t->width && ((int64_t)s->y + s->h) * k >= t->height;
 }
 
 static void clear_attachment(VkExec *ex, const VkClearAttachment *a) {
@@ -1124,6 +1160,7 @@ static void walk(VkExec *ex, const op_hdr *h, int depth) {
         case OP_BARRIER: vk_exec_barrier(ex); break;
         case OP_WAIT_SYNC: break;   // submit preparation waited before any replay/snapshot; source may be gone
         case OP_FENCE_SYNC: break;   // fenced on submit in nvn_api_core.c
+        case OP_WAIT_EVENT: break;   // submit preparation waited before any replay/snapshot
         case OP_DRAW: case OP_DRAW_IDX: case OP_DISPATCH: case OP_UPDATE_UB: case OP_DRAW_IDX_IND: case OP_DRAW_IDX_IND_COUNT:
         case OP_DISPATCH_IND: {
             int is_draw = h->op == OP_DRAW || h->op == OP_DRAW_IDX || h->op == OP_DRAW_IDX_IND || h->op == OP_DRAW_IDX_IND_COUNT;

@@ -31,10 +31,10 @@ static struct {
     VkPipelineLayout layout;
     VkPipeline easu, rcas;
     VkSampler sampler;
-    VkImage img[2];                // EASU output, RCAS output
-    VmaAllocation alloc[2];
-    VkImageView view[2];
-    uint32_t w, h;                 // their size
+    VkImage img[2], s_img[2];      // EASU output, RCAS output (present and 3D scene)
+    VmaAllocation alloc[2], s_alloc[2];
+    VkImageView view[2], s_view[2];
+    uint32_t w, h, sw, sh;         // their sizes
     VkImageView src_view[SLOTS];   // the source view each slot's last frame read
     int logged;
 } F;
@@ -129,6 +129,51 @@ static int ensure_images(VkCtx *c, uint32_t w, uint32_t h) {
     }
     F.w = w;
     F.h = h;
+    return 1;
+}
+
+static void free_scene_images(VkCtx *c) {
+    for (int i = 0; i < 2; i++) {
+        if (F.s_view[i]) vkDestroyImageView(c->device, F.s_view[i], NULL);
+        if (F.s_img[i]) vmaDestroyImage(c->vma, F.s_img[i], F.s_alloc[i]);
+        F.s_view[i] = VK_NULL_HANDLE;
+        F.s_img[i] = VK_NULL_HANDLE;
+    }
+    F.sw = F.sh = 0;
+}
+
+static int ensure_scene_images(VkCtx *c, uint32_t w, uint32_t h) {
+    if (F.s_img[0] && F.sw == w && F.sh == h) return 1;
+    if (F.s_img[0]) {
+        rec_drain();
+        vk_queue_lock();
+        vkDeviceWaitIdle(c->device);
+        vk_queue_unlock();
+        free_scene_images(c);
+    }
+    for (int i = 0; i < 2; i++) {
+        VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+                                .format = VK_FORMAT_R16G16B16A16_SFLOAT, .extent = {w, h, 1}, .mipLevels = 1,
+                                .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        if (vmaCreateImage(c->vma, &ci, &ai, &F.s_img[i], &F.s_alloc[i], NULL) != VK_SUCCESS) {
+            F.s_img[i] = VK_NULL_HANDLE;
+            free_scene_images(c);
+            return 0;
+        }
+        VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = F.s_img[i],
+                                    .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+                                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        if (vkCreateImageView(c->device, &vi, NULL, &F.s_view[i]) != VK_SUCCESS) {
+            F.s_view[i] = VK_NULL_HANDLE;
+            free_scene_images(c);
+            return 0;
+        }
+    }
+    F.sw = w;
+    F.sh = h;
     return 1;
 }
 
@@ -236,10 +281,69 @@ int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, 
     return 1;
 }
 
+int vk_fsr_scene(VkCommandBuffer cb, VkImageView src_view, VkImage src_img, uint32_t sw, uint32_t sh, VkImage dst_img,
+                 uint32_t dst_level, uint32_t dst_layer, uint32_t dw, uint32_t dh) {
+    const char *up = cfg_value("TOTK_UPSCALER");
+    if (!up || (strcmp(up, "fsr") && strcmp(up, "fsr4")) || !src_view || !src_img || !dst_img || dw <= sw || dh <= sh)
+        return 0;
+    int sharp = cfg_int("TOTK_SHARPNESS");
+    if (sharp < 0) sharp = 0;
+    if (sharp > 100) sharp = 100;
+    VkCtx *c = vk_ctx();
+    if (!F.tried) init(c);
+    if (!F.ok || !ensure_scene_images(c, dw, dh)) return 0;
+    static int last_sharp = -1;
+    static uint32_t last_sw, last_dw;
+    static uint64_t fsr_frames;
+    float stops = (float)(100 - sharp) / 50.0f;
+    if (sharp != last_sharp || sw != last_sw || dw != last_dw) {
+        last_sharp = sharp, last_sw = sw, last_dw = dw;
+        rt_log("vk: AMD FSR 1.0 3D scene upscale %ux%u -> %ux%u (sharpness %d%%, RCAS stops=%.2f)",
+               sw, sh, dw, dh, sharp, stops);
+    }
+    if (++fsr_frames % 600 == 0)
+        rt_log("vk: AMD FSR 1.0 3D scene active for %llu frames (%ux%u -> %ux%u)",
+               (unsigned long long)fsr_frames, sw, sh, dw, dh);
+    const VkPipelineStageFlags2 ALL = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, CS = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                XF = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    barrier(cb, src_img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, ALL,
+            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, CS, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    for (int i = 0; i < 2; i++)
+        barrier(cb, F.s_img[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, CS | XF, 0, CS,
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    uint32_t gx = (dw + 15) / 16, gy = (dh + 15) / 16;
+    float easu[8] = {(float)sw, (float)sh, (float)sw, (float)sh, (float)dw, (float)dh, 0.0f, 0.0f};
+    bind_pass(cb, F.easu, src_view, F.s_view[0], easu);
+    vkCmdDispatch(cb, gx, gy, 1);
+    int last = 0;
+    if (sharp > 0) {
+        barrier(cb, F.s_img[0], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, CS,
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, CS, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        float rcas[8] = {(float)dw, (float)dh, stops, 0, 0, 0, 0, 0};
+        bind_pass(cb, F.rcas, F.s_view[0], F.s_view[1], rcas);
+        vkCmdDispatch(cb, gx, gy, 1);
+        last = 1;
+    }
+    barrier(cb, F.s_img[last], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, CS,
+            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, XF, VK_ACCESS_2_TRANSFER_READ_BIT);
+    barrier(cb, dst_img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, ALL,
+            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkImageBlit region = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                          .srcOffsets = {{0, 0, 0}, {(int)dw, (int)dh, 1}},
+                          .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, dst_level, dst_layer, 1},
+                          .dstOffsets = {{0, 0, 0}, {(int)dw, (int)dh, 1}}};
+    vkCmdBlitImage(cb, F.s_img[last], VK_IMAGE_LAYOUT_GENERAL, dst_img, VK_IMAGE_LAYOUT_GENERAL, 1, &region,
+                   VK_FILTER_NEAREST);
+    barrier(cb, dst_img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL,
+            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    return 1;
+}
+
 void vk_fsr_release(void) {
     VkCtx *c = vk_ctx();
     if (!c || !F.tried) return;
     free_images(c);
+    free_scene_images(c);
     for (int i = 0; i < SLOTS; i++)
         if (F.src_view[i]) vkDestroyImageView(c->device, F.src_view[i], NULL);
     if (F.easu) vkDestroyPipeline(c->device, F.easu, NULL);

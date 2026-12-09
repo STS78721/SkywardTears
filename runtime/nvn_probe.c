@@ -480,6 +480,7 @@ static uint64_t record_all(void) {
     static const uint32_t pushed[4] = {0x39b60b61, 0x3a21d13a, 0x45340000, 0x44ca8000};   // 1/2880, 1/1620, 2880, 1620
     REC(OP_PUSH_CONST, CALL(nvnCommandBufferPushGraphicsConstants, U(c), 0, 0x10, sizeof pushed, U(pushed)));
     REC(OP_WAIT_SYNC, CALL(nvnCommandBufferWaitSync, U(c), U(&syncs)));
+    REC(OP_WAIT_EVENT, CALL(nvnCommandBufferWaitEvent, U(c), U(&ev), NVN_EVENT_WAIT_MODE_EQUAL, 1));
     CALL(nvnCommandBufferPushComputeConstants, U(c), 0, 0, 2, U(pushed));   // under 4 bytes: dropped, as the driver does
     static const int thresholds[4] = {1, 2, 3, 4};
     CALL(nvnCommandBufferSetColorReductionEnable, U(c), 1);   // hints: nothing recorded
@@ -726,6 +727,11 @@ static void parse_all(uint64_t h) {
         }
         case OP_WAIT_SYNC: CHECK(((const p_wait_sync *)a)->sync == (const sync_t *)(const void *)&syncs,
                                  "WAIT_SYNC retains the submit-time source pointer"); break;
+        case OP_WAIT_EVENT: {
+            const p_wait_event *w = a;
+            CHECK(w->val && w->mode == NVN_EVENT_WAIT_MODE_EQUAL && w->value == 1, "WAIT_EVENT payload");
+            break;
+        }
         default: CHECK(0, "unexpected op %s", nvn_op_name(o->op)); break;
         }
     }

@@ -147,6 +147,7 @@ NVN_API(nvnTextureBuilderSetPackagedTextureLayout) {
     b->has_layout = l != NULL;
     if (l) memcpy(b->layout, l->layout, 8);
     b->d.pkg_block_h = l ? l->layout[0] + 1 : 0;
+    b->d.legacy_gob = (l && l->layout[6] == 1) ? 1u : 0u;
 }
 // void nvnTextureBuilderSetPackagedTextureData(NVNtextureBuilder *b, const void *data): packaged (already GPU-laid-out)
 // data, copied into the texture's pool storage at Initialize
@@ -788,7 +789,9 @@ NVN_API(nvnWindowSetCrop) {
     win_t *o = WN(c);
     int v[4] = {(int)arg_x(c, 1), (int)arg_x(c, 2), (int)arg_x(c, 3), (int)arg_x(c, 4)};
     const tex_t *t0 = (const tex_t *)o->tex[0];
-    if (t0 && t0->d.width > 0 && t0->d.height > 0) {
+    const RtGameProfile *gp = game_profile();
+    int is_totk = gp && gp->short_name && !strcmp(gp->short_name, "totk");
+    if (!is_totk && t0 && t0->d.width > 0 && t0->d.height > 0) {
         unsigned want[2] = {0};
         res_wanted(want);
         if (want[0] > 1920 && v[2] <= 1920 && v[3] <= 1080 && t0->d.width >= want[0] && v[0] == 0 && v[1] == 0) {
@@ -824,7 +827,7 @@ static uint64_t pace(uint64_t *target, uint64_t now, uint64_t period) {
     return 0;
 }
 
-static void sleep_until(uint64_t deadline) {
+void nvn_sleep_until(uint64_t deadline) {
     uint64_t now = kern_now_ns();
     if (now >= deadline) return;
     // High-resolution waitable timer to 1 ms before deadline, then brief yield/pause spin to avoid Windows Sleep()
@@ -838,9 +841,10 @@ static void sleep_until(uint64_t deadline) {
     }
 }
 
-// NVNwindowAcquireTextureResult nvnWindowAcquireTexture(NVNwindow *w, NVNsync *s, int *index): blocks here, not in the
-// present, until the image's previous present plus one period has passed (the game often presents with a lock held).
-// That is the time the next frame goes to the display, so the image is free as soon as that time is reached.
+// NVNwindowAcquireTextureResult nvnWindowAcquireTexture(NVNwindow *w, NVNsync *s, int *index): per the NVN spec, when
+// the caller provides textureAvailableSync `s`, acquiring returns immediately and `s` signals when the display engine
+// finishes scanning out image `idx` (at o->avail[idx]), so nvnSyncWait(s) paces the loop AFTER the game stops its CPU
+// work timer. Games that never call nvnSyncWait(s) are still bounded here if they run more than one period ahead.
 NVN_API(nvnWindowAcquireTexture) {
     win_t *o = arg_p(c, 0);
     sync_t *s = arg_p(c, 1);
@@ -849,17 +853,28 @@ NVN_API(nvnWindowAcquireTexture) {
     int idx = o->active ? o->next++ % o->active : 0;
     *out = idx;
     uint64_t at = idx < 4 ? o->avail[idx] : 0;
-    if (at) {
-        uint64_t p0 = perf_begin();
-        sleep_until(at);
-        perf_end(PERF_PACE, p0);
-    }
-    // The sync means "the display no longer reads this image". Presents are copies queued in submit order, so it is
-    // already satisfied: fenced = 3 with fence 0.
     if (s) {
+        uint64_t period = present_period(o), now = kern_now_ns();
+        if (at && period && at > now + period) {
+            uint64_t p0 = perf_begin();
+            nvn_sleep_until(at - period);
+            perf_end(PERF_PACE, p0);
+        }
         s->fenced = 3;
         s->fence = 0;
+        s->wait_until_ns = at;
+    } else if (at) {
+        uint64_t p0 = perf_begin();
+        nvn_sleep_until(at);
+        perf_end(PERF_PACE, p0);
     }
+    {
+        uint64_t p0 = perf_begin();
+        vk_reflex_sleep();
+        vk_antilag_sleep();
+        perf_end(PERF_PACE, p0);
+    }
+    vk_reflex_marker(0, vk_reflex_frame_begin());   // VK_LATENCY_MARKER_SIMULATION_START_NV: new frame + present ID
     ret_x(c, NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS);
 }
 
@@ -875,6 +890,7 @@ NVN_API(nvnQueuePresentTexture) {
     if (o->magic != NVN_WIN_MAGIC || idx < 0 || idx >= o->ntex || idx >= 4 || !o->tex[idx])
         rt_fatal("nvn: QueuePresentTexture of image %d on window %p", idx, (void *)o);
     o->presents++;
+    vk_reflex_marker(1, vk_reflex_frame());   // VK_LATENCY_MARKER_SIMULATION_END_NV
     const tex_t *t = (const tex_t *)o->tex[idx];
     int crop[4];
     memcpy(crop, o->crop, sizeof crop);
@@ -885,9 +901,7 @@ NVN_API(nvnQueuePresentTexture) {
     uint64_t slot = now + pace(&o->pace, now, period);
     gfx_backend()->present(t, crop, slot);
     o->ticket[idx] = o->presents;
-    // Anchor image availability to the phase-locked pacer grid (o->pace + period) rather than (slot + period):
-    // when a single frame arrives slightly late (now > next, so slot == now while o->pace keeps phase at next),
-    // using slot ratchets every subsequent acquire deadline forward by the overshoot, drifting 60 Hz down to ~59.8 Hz.
+    // Image `idx` scans out during [o->pace, o->pace + period) and is released for reuse at o->pace + period.
     o->avail[idx] = (o->pace ? o->pace : slot) + period;
     frame_step_present(slot, o->interval);   // frame_rate.c: the real-time step follows the display times
     rt_frame_presented(t, crop, o->presents);

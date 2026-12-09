@@ -315,9 +315,29 @@ inline LoweredProgram LowerToMaxwell(std::span<const Instruction> code, Lowering
                              (op == 0x81c && instruction.Bits(67, 1)) || op == 0xf60 ||
                              op == 0x987 || (op == 0x983 && instruction.Bits(91, 1)) ||
                              op == 0xc0b || op == 0xc11 || op == 0x896 || op == 0xf66 ||
-                             op == 0x2bf || op == 0xf63;
+                             op == 0x2bf || op == 0xf63 || op == 0xc07 || op == 0xc08 ||
+                             op == 0x499;
 
     }
+    u32 uniform_base = 216U;
+    if (uses_uniform_bank) {
+        u32 max_native_gpr = 0;
+        for (const auto& insn : code) {
+            if (insn.Bits(12, 4) == 15) continue;
+            const u32 op = insn.Bits(0, 12);
+            for (const u32 bit : {16U, 24U, 32U, 64U}) {
+                if (bit == 32 && insn.Bits(9, 3) != 1 && op != 0xb60 && op != 0xb66 &&
+                    op != 0xf60 && op != 0xf63 && op != 0xf66)
+                    continue;
+                const u32 reg = insn.Bits(bit, 8);
+                if (reg < 246 && reg > max_native_gpr) max_native_gpr = reg;
+            }
+        }
+        if (max_native_gpr >= 216 && max_native_gpr < 236) {
+            uniform_base = std::min(238U, (max_native_gpr + 4U) & ~1U);
+        }
+    }
+    const u32 scratch_limit = uses_uniform_bank ? uniform_base : 246U;
     // The f32 HMMA emulation keeps its accumulators and fragments in R240-R245, which a program
     // may use itself (or hold UR22-UR27 in, with the uniform bank): take it only when no operand
     // field names R236-R245 (a wide write from R236 up reaches R240). False positives just keep
@@ -384,12 +404,13 @@ inline LoweredProgram LowerToMaxwell(std::span<const Instruction> code, Lowering
         std::array<u8, 7> p_up{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
         bool operator==(const HandleState&) const = default;
     };
-    // UR0-UR21 live in R216-R237 and UR22-UR27 in R240-R245 (R239 holds the uniform
-    // predicates), so even/odd pairs stay adjacent. Sites that still check reg < 16 rely on
-    // UR0-UR15 being R216-R231.
+    // UR0..UR(low_cap-1) live in R[uniform_base..237] and the next 6 URs in R240-R245 (R239 holds
+    // the uniform predicates), so even/odd pairs stay adjacent. When max_native_gpr < 216,
+    // uniform_base == 216 and low_cap == 22 (UR0-UR21 in R216-R237, UR22-UR27 in R240-R245).
+    const u32 uniform_low_cap = 238U - uniform_base;
     const auto uniform_register = [&](u32 reg) -> u32 {
-        if (reg < 22) return 216 + reg;
-        if (reg < 28) return 218 + reg;
+        if (reg < uniform_low_cap) return uniform_base + reg;
+        if (reg < uniform_low_cap + 6U) return 240U + (reg - uniform_low_cap);
         if (reg == 63) return 255;
         return ~0U;
     };
@@ -445,7 +466,7 @@ inline LoweredProgram LowerToMaxwell(std::span<const Instruction> code, Lowering
         const bool uniform_dst =
             op == 0x2a4 || op == 0x8a4 || op == 0x891 || op == 0x890 || op == 0x290 ||
             op == 0x292 || op == 0x092 || op == 0x892 || op == 0x291 || op == 0x896 ||
-            op == 0x899 || op == 0x882 || op == 0xc82 || op == 0xab9 || op == 0xabb ||
+            op == 0x899 || op == 0x499 || op == 0x882 || op == 0xc82 || op == 0xab9 || op == 0xabb ||
             op == 0x883 || op == 0x3c2 || op == 0x2bd || op == 0x2be ||
             op == 0x2bf || op == 0x886 || op == 0x2a5 || op == 0x9c3;
         if (uniform_dst) {
@@ -736,7 +757,7 @@ inline LoweredProgram LowerToMaxwell(std::span<const Instruction> code, Lowering
         for (u32 bit : {16U, 24U, 32U, 64U}) {
             if (bit == 32 && insn.Bits(9, 3) != 1 && opcode != 0xb60 && opcode != 0xb66 && opcode != 0xf60 && opcode != 0xf63 && opcode != 0xf66) continue;
             const u32 reg = insn.Bits(bit, 8);
-            if (reg >= (uses_uniform_bank ? 216U : 246U) && reg < 255) return fail(index, "native program uses lowering scratch registers");
+            if (reg >= scratch_limit && reg < 255) return fail(index, "native program uses lowering scratch registers");
         }
         bool rewritten_uniform = false;
         bool uniform_guard = false;
@@ -1047,6 +1068,96 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
                 return fail(index, "native integer-to-float conversion mode");
             emit(base(0x5cb8000000000000ULL) | (u64{2} << 8) | (u64{3} << 10) | (u64{source} << 20) |
                  (u64{insn.Bits(78, 2)} << 39));
+            break;
+        }
+        case 0x310: { // F2F 64-bit: F2F.F64.F32 (w2=0x00201800) and F2F.F32.F64 (w2=0x00301000).
+            const bool to_f64 = insn.words[2] == 0x00201800U;
+            const bool from_f64 = insn.words[2] == 0x00301000U;
+            const u32 src = insn.Bits(32, 8);
+            if ((!to_f64 && !from_f64) || insn.Bits(24, 8) || (insn.words[1] & ~0xc00000ffU) ||
+                (to_f64 && ((dest & 1) || dest >= scratch_limit - 1U)) ||
+                (from_f64 && src != 255 && ((src & 1) || src >= scratch_limit - 1U)))
+                return fail(index, "native 64-bit float conversion mode");
+            emit(base(0x5ca8000000000000ULL) | (u64{to_f64 ? 3U : 2U} << 8) | (u64{to_f64 ? 2U : 3U} << 10) |
+                 (u64{src} << 20) | (u64{insn.Bits(62, 1)} << 49) | (u64{insn.Bits(63, 1)} << 45));
+            break;
+        }
+        case 0x228: case 0xa28: { // DMUL Rd, Ra, Rb / c[bank][off]
+            const u32 a = insn.Bits(24, 8);
+            const u32 limit = scratch_limit - 1U;
+            if ((insn.words[2] & ~0x0000c300U) ||
+                (dest != 255 && ((dest & 1) || dest >= limit)) ||
+                (a != 255 && ((a & 1) || a >= limit)))
+                return fail(index, "native DMUL mode");
+            if (opcode == 0xa28) {
+                if (!valid_cbuf()) return fail(index, "native DMUL cbuf mode");
+                emit(base(0x4c80000000000000ULL) | (u64{a} << 8) | cbuf() |
+                     (u64{insn.Bits(78, 2)} << 39) | (u64{insn.Bits(63, 1)} << 45) |
+                     (u64{insn.Bits(73, 1)} << 46) | (u64{insn.Bits(72, 1)} << 48) |
+                     (u64{insn.Bits(62, 1)} << 49));
+            } else {
+                const u32 b = insn.Bits(32, 8);
+                if ((insn.words[1] & ~0xc00000ffU) || (b != 255 && ((b & 1) || b >= limit)))
+                    return fail(index, "native DMUL mode");
+                emit(base(0x5c80000000000000ULL) | (u64{a} << 8) | (u64{b} << 20) |
+                     (u64{insn.Bits(78, 2)} << 39) | (u64{insn.Bits(63, 1)} << 45) |
+                     (u64{insn.Bits(73, 1)} << 46) | (u64{insn.Bits(72, 1)} << 48) |
+                     (u64{insn.Bits(62, 1)} << 49));
+            }
+            break;
+        }
+        case 0x229: case 0x629: case 0xa29: { // DADD Rd, Ra, Rc / c[bank][off]
+            const u32 a = insn.Bits(24, 8);
+            const u32 limit = scratch_limit - 1U;
+            if ((dest != 255 && ((dest & 1) || dest >= limit)) ||
+                (a != 255 && ((a & 1) || a >= limit)))
+                return fail(index, "native DADD mode");
+            if (opcode == 0x629 || opcode == 0xa29) {
+                if (!valid_cbuf() || (insn.words[2] & ~0x0000c300U))
+                    return fail(index, "native DADD cbuf mode");
+                emit(base(0x4c70000000000000ULL) | (u64{a} << 8) | cbuf() |
+                     (u64{insn.Bits(78, 2)} << 39) | (u64{insn.Bits(63, 1)} << 45) |
+                     (u64{insn.Bits(73, 1)} << 46) | (u64{insn.Bits(72, 1)} << 48) |
+                     (u64{insn.Bits(62, 1)} << 49));
+            } else {
+                const u32 c = insn.Bits(64, 8);
+                if (insn.words[1] || (insn.words[2] & ~0x0000cf00U & ~0xffU) ||
+                    (c != 255 && ((c & 1) || c >= limit)))
+                    return fail(index, "native DADD mode");
+                emit(base(0x5c70000000000000ULL) | (u64{a} << 8) | (u64{c} << 20) |
+                     (u64{insn.Bits(78, 2)} << 39) | (u64{insn.Bits(75, 1)} << 45) |
+                     (u64{insn.Bits(73, 1)} << 46) | (u64{insn.Bits(72, 1)} << 48) |
+                     (u64{insn.Bits(74, 1)} << 49));
+            }
+            break;
+        }
+        case 0x22b: case 0x62b: case 0xa2b: { // DFMA Rd, Ra, Rb, Rc (0x62b: Rc * Ra + c[]; 0xa2b: c[] * Ra + Rc)
+            const u32 a = insn.Bits(24, 8), c = insn.Bits(64, 8);
+            const u32 limit = scratch_limit - 1U;
+            if ((insn.words[2] & ~0x0000c900U & ~0xffU) ||
+                (dest != 255 && ((dest & 1) || dest >= limit)) ||
+                (a != 255 && ((a & 1) || a >= limit)) ||
+                (c != 255 && ((c & 1) || c >= limit)))
+                return fail(index, "native DFMA mode");
+            if (opcode == 0x22b) {
+                const u32 b = insn.Bits(32, 8);
+                if ((insn.words[1] & ~0x800000ffU) || (b != 255 && ((b & 1) || b >= limit)))
+                    return fail(index, "native DFMA mode");
+                const u32 neg_ab = insn.Bits(72, 1) ^ insn.Bits(63, 1);
+                emit(base(0x5b70000000000000ULL) | (u64{a} << 8) | (u64{b} << 20) |
+                     (u64{c} << 39) | (u64{neg_ab} << 48) | (u64{insn.Bits(75, 1)} << 49) |
+                     (u64{insn.Bits(78, 2)} << 51));
+            } else {
+                if (!valid_cbuf()) return fail(index, "native DFMA cbuf mode");
+                // 0x62b (form 3): Ra * Rc + c[]; Maxwell DfmaRc = 0x5370, neg_c = bit 63, neg_ab = bit 72 ^ bit 75
+                // 0xa2b (form 5): Ra * c[] + Rc; Maxwell DfmaC  = 0x4b70, neg_c = bit 75, neg_ab = bit 72 ^ bit 63
+                const bool rc_mul = opcode == 0x62b;
+                const u32 neg_ab = insn.Bits(72, 1) ^ (rc_mul ? insn.Bits(75, 1) : insn.Bits(63, 1));
+                const u32 neg_c = rc_mul ? insn.Bits(63, 1) : insn.Bits(75, 1);
+                emit(base(rc_mul ? 0x5370000000000000ULL : 0x4b70000000000000ULL) |
+                     (u64{a} << 8) | cbuf() | (u64{c} << 39) |
+                     (u64{neg_ab} << 48) | (u64{neg_c} << 49) | (u64{insn.Bits(78, 2)} << 51));
+            }
             break;
         }
         case 0x304: { // F2F.F16.F32, scalar round-to-nearest conversion.
@@ -1435,18 +1546,59 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
         case 0x886: { // VOTEU ballot and independent uniform predicate output.
             const u32 output = insn.Bits(81, 3), target = insn.Bits(16, 8);
             const u32 mapped_target = uniform_register(target);
+            const u32 mode = insn.Bits(72, 2);
             if (mapped_target == ~0U || insn.Bits(24, 8) || insn.words[1] ||
-                (insn.words[2] & ~0x078e0300U) || insn.Bits(72, 2) > 2 || native_predicate != 7)
+                (insn.words[2] & ~0x078e0300U) || mode > 2)
                 return fail(index, "native uniform vote mode");
+            if (native_predicate == 15) break; // @!PT: never executes
             const u32 temporary = output == 7 ? 7 : 6 - output;
             const u32 mask = 1U << temporary;
-            if (output != 7) emit(0x38e8000000070000ULL | 253 | (u64{255} << 8) | (u64{mask} << 20));
-            emit(0x50d8000000070000ULL | mapped_target |
-                (u64{insn.Bits(87, 4)} << 39) | (u64{temporary} << 45) | (u64{insn.Bits(72, 2)} << 48));
-            if (output != 7) {
-                emit(0x38e8000000070000ULL | 239 | (u64{239} << 8) | (u64{mask} << 20));
-                emit(0x38f0000000070000ULL | (u64{253} << 8) | (u64{mask} << 20));
+            if (native_predicate == 7) {
+                if (output != 7) emit(0x38e8000000070000ULL | 253 | (u64{255} << 8) | (u64{mask} << 20));
+                emit(0x50d8000000070000ULL | mapped_target |
+                    (u64{insn.Bits(87, 4)} << 39) | (u64{temporary} << 45) | (u64{mode} << 48));
+                if (output != 7) {
+                    emit(0x38e8000000070000ULL | 239 | (u64{239} << 8) | (u64{mask} << 20));
+                    emit(0x38f0000000070000ULL | (u64{253} << 8) | (u64{mask} << 20));
+                }
+                break;
             }
+            // Predicated @Pg VOTEU: only lanes with Pg true participate; uniform outputs (URd, UPd)
+            // are updated warp-uniformly only when at least one active lane satisfies Pg.
+            const u32 src_pred = insn.Bits(87, 4);
+            const u32 any_pred = (temporary == 6) ? 5U : 6U;
+            emit(0x38e8000000070000ULL | 253 | (u64{255} << 8) | (u64{0x7f} << 20));
+            emit(0x50d8000000070000ULL | 250 | (u64{native_predicate} << 39) |
+                 (u64{7} << 45) | (u64{1} << 48));
+            emit(0x5090000000070000ULL | (u64{6} << 3) | 7 |
+                 (u64{native_predicate} << 12) | (u64{src_pred} << 29) | (u64{7} << 39));
+            emit(0x50d8000000070000ULL | 251 | (u64{6} << 39) |
+                 (u64{7} << 45) | (u64{1} << 48));
+            emit(0x5b60000000070000ULL | 7 | (u64{any_pred} << 3) | (u64{250} << 8) |
+                 (u64{255} << 20) | (u64{7} << 39) | (u64{5} << 49));
+            if (mapped_target != 255) {
+                emit(0x5ca0000000070000ULL | mapped_target | (u64{251} << 8) |
+                     (u64{mapped_target} << 20) | (u64{any_pred} << 39));
+            }
+            if (output != 7) {
+                if (mode == 1) {
+                    emit(0x5b60000000070000ULL | 7 | (u64{temporary} << 3) | (u64{251} << 8) |
+                         (u64{255} << 20) | (u64{7} << 39) | (u64{5} << 49));
+                } else if (mode == 0) {
+                    emit(0x5b60000000070000ULL | 7 | (u64{temporary} << 3) | (u64{251} << 8) |
+                         (u64{250} << 20) | (u64{7} << 39) | (u64{2} << 49));
+                } else {
+                    const u32 eq_tmp = (temporary != 4 && any_pred != 4) ? 4U
+                                     : (temporary != 5 && any_pred != 5) ? 5U : 6U;
+                    emit(0x5b60000000070000ULL | 7 | (u64{eq_tmp} << 3) | (u64{251} << 8) |
+                         (u64{255} << 20) | (u64{7} << 39) | (u64{2} << 49));
+                    emit(0x5b60000000070000ULL | 7 | (u64{temporary} << 3) | (u64{251} << 8) |
+                         (u64{250} << 20) | (u64{eq_tmp} << 39) | (u64{1} << 45) | (u64{2} << 49));
+                }
+                emit(0x38e8000000000000ULL | (u64{any_pred} << 16) | 239 |
+                     (u64{239} << 8) | (u64{mask} << 20));
+            }
+            emit(0x38f0000000070000ULL | (u64{253} << 8) | (u64{0x7f} << 20));
             break;
         }
         case 0x3c2: { // R2UR: broadcast the first lane satisfying the execution predicate.
@@ -1708,15 +1860,16 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
                 (u64{insn.Bits(81, 3)} << 48));
             break;
         }
-        case 0x98e: { // RED.E.{ADD..XOR}.STRONG.GPU U32 (op in bits 87-89), register address.
-            if ((insn.words[2] & ~0x0380003fU) == 0x0c10e100 && insn.Bits(24, 8) == 255) {
+        case 0x98e: { // RED.E.{ADD..XOR}.STRONG.GPU (op in bits 87-89, type in 73-75), register or uniform address.
+            if ((insn.words[2] & ~0x03800e3fU) == 0x0c10e100 && insn.Bits(24, 8) == 255) {
                 // [URa + offset]: a uniform 64-bit address with a signed byte offset.
                 const u32 address = uniform_register(insn.Bits(64, 6));
+                const u32 type = insn.Bits(73, 3);
                 const s32 offset = static_cast<s32>(insn.Bits(40, 24) << 8) >> 8;
-                if (address == ~0U || (address & 1) || offset < -0x80000 || offset > 0x7ffff)
+                if (address == ~0U || (address & 1) || type > 5 || offset < -0x80000 || offset > 0x7ffff)
                     return fail(index, "native global reduction uniform address");
                 emit(0xebf8000000000000ULL | predicate | insn.Bits(32, 8) | (u64{address} << 8) |
-                     (u64{insn.Bits(87, 3)} << 23) | (u64{static_cast<u32>(offset) & 0xfffff} << 28) |
+                     (u64{type} << 20) | (u64{insn.Bits(87, 3)} << 23) | (u64{static_cast<u32>(offset) & 0xfffff} << 28) |
                      (u64{1} << 48));
                 break;
             }
@@ -1731,23 +1884,29 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
                  (u64{static_cast<u32>(offset) & 0xfffff} << 28) | (u64{insn.Bits(72, 1)} << 48));
             break;
         }
-        case 0x2bd: // UFLO.U32, the highest set-bit index (.SH, bit 74: its shift amount).
-            if (dest >= 16 || insn.words[1] >= 16 || (insn.words[2] & ~0x400U) != 0x080e0000 || native_predicate != 7)
+        case 0x2bd: { // UFLO.U32, the highest set-bit index (.SH, bit 74: its shift amount).
+            const u32 td = uniform_register(static_cast<u32>(dest)), ts = uniform_register(insn.words[1]);
+            if (td == ~0U || td == 255 || ts == ~0U || (insn.words[2] & ~0x400U) != 0x080e0000 || native_predicate != 7)
                 return fail(index, "native uniform leading bit mode");
-            emit(0x5c30000000000000ULL | predicate | (dest + 216) | (u64{insn.words[1] + 216} << 20) |
+            emit(0x5c30000000000000ULL | predicate | td | (u64{ts} << 20) |
                  (u64{insn.Bits(74, 1)} << 41));
             break;
-        case 0x2be: // UBREV, as a bit-reversing zero shift like BREV.
-            if (dest >= 16 || insn.words[1] >= 16 || insn.words[2] != 0x08000000 || native_predicate != 7)
+        }
+        case 0x2be: { // UBREV, as a bit-reversing zero shift like BREV.
+            const u32 td = uniform_register(static_cast<u32>(dest)), ts = uniform_register(insn.words[1]);
+            if (td == ~0U || td == 255 || ts == ~0U || insn.words[2] != 0x08000000 || native_predicate != 7)
                 return fail(index, "native uniform bit reverse mode");
-            emit(0x3828000000000000ULL | predicate | (dest + 216) | (u64{insn.words[1] + 216} << 8) |
+            emit(0x3828000000000000ULL | predicate | td | (u64{ts} << 8) |
                  (u64{1} << 39) | (u64{1} << 40));
             break;
-        case 0x2bf: // UPOPC, a uniform population count (an active-lane count after VOTEU).
-            if (dest >= 16 || insn.words[1] >= 16 || insn.words[2] != 0x08000000 || native_predicate != 7)
+        }
+        case 0x2bf: { // UPOPC, a uniform population count (an active-lane count after VOTEU).
+            const u32 td = uniform_register(static_cast<u32>(dest)), ts = uniform_register(insn.words[1]);
+            if (td == ~0U || td == 255 || ts == ~0U || insn.words[2] != 0x08000000 || native_predicate != 7)
                 return fail(index, "native uniform population count mode");
-            emit(0x5c08000000000000ULL | predicate | (dest + 216) | (u64{insn.words[1] + 216} << 20));
+            emit(0x5c08000000000000ULL | predicate | td | (u64{ts} << 20));
             break;
+        }
         case 0x3a1: { // MATCH.ALL with only the all-equal predicate retained.
             const u32 source = insn.Bits(24, 8), target = insn.Bits(81, 3);
             const u32 words = insn.Bits(73, 1) ? 2U : 1U;
@@ -1771,30 +1930,40 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
             restore_predicate();
             break;
         }
-        case 0x3c4: { // REDUX.SUM (modulo 2^32), .MAX.U32, .MIN.U32, or .OR over the actual active lanes.
+        case 0x3c4: { // REDUX.SUM (modulo 2^32), .MAX.{U32,S32}, .MIN.{U32,S32}, or .OR over the actual active lanes.
             const u32 source = insn.Bits(24, 8), target = uniform_register(static_cast<u32>(dest));
-            const bool maximum = insn.words[2] == 0x14000;
-            const bool minimum = insn.words[2] == 0x10000;
+            const bool is_signed = insn.Bits(73, 1) != 0;
+            const u32 mode = insn.words[2] & ~0x200U;
+            const bool maximum = mode == 0x14000;
+            const bool minimum = mode == 0x10000;
             const bool bitwise_or = insn.words[2] == 0x4000;
+            const bool sum = insn.words[2] == 0xc000;
             if (target == ~0U || target == 255 || insn.words[1] ||
-                (insn.words[2] != 0xc000 && !maximum && !minimum && !bitwise_or) ||
+                (!sum && !maximum && !minimum && !bitwise_or) ||
                 native_predicate != 7)
                 return fail(index, "native warp reduction mode");
             emit(0x50d8000000070000ULL | 250 | (u64{7} << 39) | (u64{7} << 45) | (u64{1} << 48));
-            mov_imm(target, minimum ? ~0U : 0);
+            const u32 identity = minimum ? (is_signed ? 0x7fffffffU : ~0U) : (maximum && is_signed ? 0x80000000U : 0U);
+            mov_imm(target, identity);
+            if (is_signed && (minimum || maximum)) mov_imm(253, identity);
             for (u32 lane = 0; lane < 32; ++lane) {
                 emit(0xef10000000070000ULL | 251 | (u64{source} << 8) | (u64{lane} << 20) |
                     (u64{1} << 28) | (u64{1} << 29) | (u64{31} << 34) | (u64{7} << 48));
                 emit(0x3828000000070000ULL | 252 | (u64{250} << 8) | (u64{lane} << 20));
                 emit(0x0400000000070000ULL | 252 | (u64{252} << 8) | (u64{1} << 20));
                 emit(0x5c10000000070000ULL | 252 | (u64{255} << 8) | (u64{252} << 20) | (u64{1} << 48));
-                // An inactive lane gives the operation's identity: 0, or all ones for MIN (OR
-                // with the inverted mask).
-                emit(0x5c40000000070000ULL | 251 | (u64{251} << 8) | (u64{252} << 20) |
-                     (u64{7} << 48) | (minimum ? (u64{1} << 41) | (u64{1} << 40) : 0));
+                // An inactive lane gives the operation's identity: 0, ~0 (unsigned MIN), or R253 (signed MIN/MAX).
+                if (is_signed && (minimum || maximum)) {
+                    // LOP3 LUT 0xca = (A & B) | (C & ~B): R252 ? R251 : R253
+                    emit(0x5be0000000070000ULL | 251 | (u64{251} << 8) | (u64{252} << 20) |
+                         (u64{0xca} << 28) | (u64{253} << 39));
+                } else {
+                    emit(0x5c40000000070000ULL | 251 | (u64{251} << 8) | (u64{252} << 20) |
+                         (u64{7} << 48) | (minimum ? (u64{1} << 41) | (u64{1} << 40) : 0));
+                }
                 if (maximum || minimum) {
                     emit(0x5c20000000070000ULL | target | (u64{target} << 8) | (u64{251} << 20) |
-                         (u64{minimum ? 7U : 15U} << 39));
+                         (u64{minimum ? 7U : 15U} << 39) | (u64{is_signed ? 1U : 0U} << 48));
                 } else if (bitwise_or) {
                     emit(0x5c40000000070000ULL | target | (u64{target} << 8) | (u64{251} << 20) |
                          (u64{1} << 41) | (u64{7} << 48));
@@ -1861,7 +2030,7 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
         case 0x59f: { // SURED.D.<op>.U32, direct descriptor.
             const u32 binding = insn.Bits(54, 5), offset = insn.Bits(40, 14);
             const u32 coordinate = insn.Bits(24, 8), data = insn.Bits(32, 8);
-            const u32 first_reserved = uses_uniform_bank ? 216U : 246U;
+            const u32 first_reserved = scratch_limit;
             const u32 dimension = insn.Bits(61, 3), red_op = insn.Bits(87, 3);
             const u32 coord_count = dimension >= 4 ? 3U : (dimension >= 2 ? 2U : 1U);
             if ((insn.words[2] & ~0x03800000U) != 0x0010e000U || dimension > 5 ||
@@ -1888,7 +2057,7 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
             const u32 channels = insn.Bits(72, 4);
             const u32 dimension = insn.Bits(61, 3);
             const u32 coord_count = dimension >= 4 ? 3U : dimension == 3 ? 2U : 1U;
-            const u32 first_reserved = uses_uniform_bank ? 216U : 246U;
+            const u32 first_reserved = scratch_limit;
             if ((insn.words[2] & ~0xf00U) != 0x001e0000 || channels == 0 || dimension == 2 || dimension > 5 ||
                 binding >= 18 || offset > 0x1fff || insn.Bits(59, 2) || dest >= first_reserved ||
                 coordinate + coord_count > first_reserved)
@@ -1916,7 +2085,7 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
             const u32 channels = insn.Bits(72, 4);
             const u32 coord_count = dimension >= 4 ? 3U : dimension == 3 ? 2U : 1U;
             const u32 data_count = static_cast<u32>(std::popcount(channels));
-            const u32 first_reserved = uses_uniform_bank ? 216U : 246U;
+            const u32 first_reserved = scratch_limit;
             if ((insn.words[2] >> 16) != 0x0010 || channels == 0 || dimension == 2 || dimension > 5 ||
                 binding >= 18 || offset > 0x1fff || insn.Bits(59, 2) ||
                 data + data_count > first_reserved || coordinate + coord_count > first_reserved)
@@ -1939,7 +2108,7 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
             const u32 data = insn.Bits(32, 8), coordinate = insn.Bits(24, 8);
             const u32 dimension = insn.Bits(61, 3), atom_op = insn.Bits(87, 4);
             const u32 coord_count = dimension >= 4 ? 3U : dimension == 3 ? 2U : 1U;
-            const u32 first_reserved = uses_uniform_bank ? 216U : 246U;
+            const u32 first_reserved = scratch_limit;
             if ((insn.words[2] & ~0x07800000U) != 0x001ee000 || atom_op > 8 ||
                 dimension == 2 || dimension > 5 || binding >= 18 || offset > 0x1fff ||
                 insn.Bits(59, 2) || coordinate + coord_count > first_reserved ||
@@ -1963,19 +2132,28 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
             emit(base(0x3828000000000000ULL) | (u64{insn.words[1]} << 8) |
                 (u64{1} << 39) | (u64{1} << 40));
             break;
-        case 0x219: case 0xa19: case 0xc19: { // U32 register, constant buffer (0xa19) or uniform (0xc19) shifts with a zero word outside the selected result.
+        case 0x219: case 0xa19: case 0xc19: { // U32/S32 register, constant buffer (0xa19) or uniform (0xc19) shifts with a zero word outside the selected result.
             const u32 low = insn.Bits(24, 8), high = insn.Bits(64, 8);
             const u32 shift = opcode == 0xc19 ? uniform_register(insn.Bits(32, 8)) : opcode == 0xa19 ? operand(1, false) : insn.Bits(32, 8);
             const bool right = insn.Bits(76, 1) != 0, high_result = insn.Bits(80, 1) != 0;
+            const bool w1_ok = opcode == 0xa19 ? (valid_cbuf() && !insn.Bits(62, 2) && operand_error.empty()) : insn.words[1] <= 255;
+            const u32 w2_mask = ~(0x000118ffU | (opcode == 0xc19 ? 0x08000000U : 0U));
+            // SHF.R.S32.HI of the high word with a zero low word: signed right shift (SHR.S32).
+            if (right && high_result && low == 255 && insn.Bits(73, 2) == 2 && shift != ~0U && w1_ok &&
+                (insn.words[2] & w2_mask) == 0x00000400U) {
+                emit(base(0x5c28000000000000ULL) | (u64{high} << 8) | (u64{shift} << 20) |
+                     (u64{insn.Bits(75, 1)} << 39) | (u64{1} << 48));
+                break;
+            }
             // SHF.R.U32 of the low word with a zero high word: a plain logical right shift.
             if (opcode != 0xa19 && right && !high_result && high == 255 && insn.Bits(73, 2) == 3 && shift != ~0U &&
                 insn.words[1] <= 255 &&
-                (insn.words[2] & ~(0x000118ffU | (opcode == 0xc19 ? 0x08000000U : 0U))) == 0x00000600U) {
+                (insn.words[2] & w2_mask) == 0x00000600U) {
                 emit(base(0x5c28000000000000ULL) | (u64{low} << 8) | (u64{shift} << 20));
                 break;
             }
-            if ((opcode == 0xa19 ? (!valid_cbuf() || insn.Bits(62, 2) || !operand_error.empty()) : insn.words[1] > 255) || insn.Bits(73, 2) != 3 || shift == ~0U ||
-                (insn.words[2] & ~(0x000118ffU | (opcode == 0xc19 ? 0x08000000U : 0U))) != 0x00000600U ||
+            if (!w1_ok || insn.Bits(73, 2) != 3 || shift == ~0U ||
+                (insn.words[2] & w2_mask) != 0x00000600U ||
                 (right ? (!high_result || low != 255) : (high_result ? low != 255 : high != 255)))
                 return fail(index, !operand_error.empty() ? operand_error : "native register shift mode");
             emit(base(right ? 0x5cf8000000000000ULL : 0x5bf8000000000000ULL) |
@@ -2109,7 +2287,7 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
             if (mode == "fast" && support_cooperative_matrix) {
                 if (insn.Bits(12, 4) != 7)
                     return fail(index, "native matrix multiply requires unconditional participation");
-                const u32 register_limit = uses_uniform_bank ? 216U : 246U;
+                const u32 register_limit = scratch_limit;
                 if ((insn.words[3] & 0xc00001ffU) || dest % 2 || a % 4 || b % 2 ||
                     (c != 255 && c % 2) || dest + 2 > register_limit ||
                     a + 4 > register_limit || b + 2 > register_limit ||
@@ -2583,7 +2761,7 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
                     return fail(index, "native texture dimension query mode");
             }
             if (binding >= 3 || (result.required_texture_buffer != ~0U && result.required_texture_buffer != binding)) {
-                const u32 limit = uses_uniform_bank ? 216U : 246U;
+                const u32 limit = scratch_limit;
                 const u32 lo_count = static_cast<u32>(std::popcount(lo_mask));
                 const u32 hi_count = static_cast<u32>(std::popcount(hi_mask));
                 if (LowerGroupDisabled("tex_bindless") || (src_a != 255 && src_a >= limit) ||
@@ -2643,7 +2821,7 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
             const bool array = dimension == 5, volume = dimension == 2;
             const bool split = second_dest != 255;
             const u32 components = static_cast<u32>(std::popcount(mask));
-            const u32 limit = uses_uniform_bank ? 216U : 246U;
+            const u32 limit = scratch_limit;
             if (handle == ~0U || handle == 255 || insn.Bits(46, 13) || !insn.Bits(91, 1) ||
                 !insn.Bits(60, 1) || insn.Bits(59, 1) || insn.Bits(76, 5) || insn.Bits(81, 3) != 7 ||
                 insn.Bits(87, 3) != 1 || (dimension != 0 && dimension != 1 && !array && !volume) ||
@@ -2672,7 +2850,7 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
             if ((insn.words[2] & ~0xffU) == 0x059e8700U) {
                 const u32 binding = insn.Bits(54, 5), offset = insn.Bits(40, 14);
                 const u32 a = insn.Bits(24, 8), b = insn.Bits(32, 8);
-                const u32 high = insn.Bits(64, 8), limit = uses_uniform_bank ? 216U : 246U;
+                const u32 high = insn.Bits(64, 8), limit = scratch_limit;
                 if (insn.Bits(59, 5) != 6 || binding >= 18 || offset > 0x1fff ||
                     a + 1 >= limit || b >= limit || (dest != 255 && dest >= limit) ||
                     (high != 255 && high >= limit) ||
@@ -2703,6 +2881,8 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
             const u32 dimension = insn.Bits(61, 3);
             const bool array = dimension == 5;
             const bool volume = dimension == 2;
+            const bool aoffi = insn.Bits(76, 1) != 0;
+            const bool ms = insn.Bits(78, 1) != 0;
             u32 source_a = insn.Bits(24, 8), source_b = insn.Bits(32, 8);
             u32 second_dest = insn.Bits(64, 8);
             // TLDS has no single-register R+B or G+B swizzle (Hyrule Warriors fetches G+B): fetch
@@ -2721,15 +2901,27 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
                 for (u32 i = 0; i < rg_masks.size(); ++i) if (rg_masks[i] == mask) swizzle = i;
             }
             if (!insn.Bits(60, 1) || (dimension != 0 && dimension != 1 && !array && !volume) ||
-                swizzle == ~0U || insn.Bits(76, 3) || insn.Bits(80, 1) ||
+                (ms && dimension != 1) || (aoffi && (dimension != 1 || ms)) ||
+                swizzle == ~0U || insn.Bits(77, 1) || insn.Bits(80, 1) ||
                 insn.Bits(81, 3) != 7 || insn.Bits(87, 3) != 1 ||
                 insn.Bits(59, 1) ||
                 insn.Bits(40, 14) > 0x1fff || insn.Bits(54, 5) >= 18 ||
                 dest == 255 || (mask & (mask - 1) && ((dest & 1) || dest >= 254)) ||
                 (split && mask == 15 && ((second_dest & 1) || second_dest >= 254)) ||
                 (array && ((source_a & 1) || source_a >= 249)) ||
-                (volume && ((source_a & 1) || source_a >= 254))) {
+                ((volume || ms || aoffi) && ((source_a & 1) || source_a >= 254))) {
                 return fail(index, "native texel fetch mode or descriptor binding");
+            }
+            // For 2D TLD.SCR.LZ.AOFFI, source_a:source_a+1 holds (x, y) and source_b holds packed
+            // signed 4-bit offsets (ox in bits 0..3, oy in bits 4..7). texelFetchOffset(t, p, 0, off)
+            // is identical to texelFetch(t, p + off, 0).
+            if (aoffi) {
+                emit(0x3800000000000000ULL | predicate | 247 | (u64{source_b} << 8) | (u64{4} << 28) | (u64{1} << 48));
+                emit(0x5c10000000000000ULL | predicate | 250 | (u64{source_a} << 8) | (u64{247} << 20));
+                emit(0x3800000000000000ULL | predicate | 247 | (u64{source_b} << 8) | (u64{4} << 20) | (u64{4} << 28) | (u64{1} << 48));
+                emit(0x5c10000000000000ULL | predicate | 251 | (u64{source_a + 1} << 8) | (u64{247} << 20));
+                source_a = 250;
+                source_b = 251;
             }
             const u32 binding = insn.Bits(54, 5);
             if (binding >= 3 || (result.required_texture_buffer != ~0U && result.required_texture_buffer != binding)) {
@@ -2739,18 +2931,20 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
                     emit(0x5c98000000000000ULL | predicate | target | (u64{15} << 39) |
                          (u64{source} << 20));
                 };
-                copy(250, source_a);
-                if (array || volume) {
-                    copy(251, source_a + 1);
-                    copy(252, source_b);
-                } else if (dimension == 1) {
-                    copy(251, source_b);
+                if (!aoffi) {
+                    copy(250, source_a);
+                    if (array || volume || ms) {
+                        copy(251, source_a + 1);
+                        copy(252, source_b);
+                    } else if (dimension == 1) {
+                        copy(251, source_b);
+                    }
                 }
                 emit(0x4c98000000070000ULL | 246 | (u64{15} << 39) |
                      (u64{insn.Bits(40, 14)} << 20) | (u64{binding} << 34));
                 emit(0xdd00000000000000ULL | predicate | 250 | (u64{250} << 8) |
                      (u64{246} << 20) | (u64{array ? 3U : volume ? 4U : dimension == 0 ? 0U : 2U} << 28) |
-                     (u64{mask} << 31) | (u64{insn.Bits(90, 1)} << 49) | (u64{7} << 51));
+                     (u64{mask} << 31) | (u64{insn.Bits(90, 1)} << 49) | (u64{ms ? 1U : 0U} << 50) | (u64{7} << 51));
                 const u32 count = static_cast<u32>(std::popcount(mask));
                 for (u32 i = 0; i < count; ++i) {
                     copy(split && i >= 2 ? second_dest + i - 2 : static_cast<u32>(dest) + i,
@@ -2768,7 +2962,7 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
             emit((0xda00000000000000ULL ^ (u64{insn.Bits(79, 1)} << 59)) | predicate | dest | (u64{source_a} << 8) |
                  (u64{source_b} << 20) | (u64{second_dest} << 28) |
                  (u64{insn.Bits(40, 14)} << 36) | (u64{insn.Bits(90, 1)} << 49) |
-                 (u64{swizzle} << 50) | (u64{array ? 8U : volume ? 7U : dimension == 0 ? 0U : 2U} << 53));
+                 (u64{swizzle} << 50) | (u64{ms ? 6U : array ? 8U : volume ? 7U : dimension == 0 ? 0U : 2U} << 53));
             break;
         }
         case 0x91a: // DEPBAR.LE SBn, count{, mask}: scoreboard waits, represented by IR data dependencies.
@@ -2814,7 +3008,7 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
             const u32 in_a = (operands + 1) / 2;
             const u32 components = static_cast<u32>(std::popcount(mask));
             const bool split = second_dest != 255;
-            const u32 scratch_start = uses_uniform_bank ? 216U : 246U;
+            const u32 scratch_start = scratch_limit;
             const u32 first_outputs = split ? std::min(2U, components) : components;
             // The operand split below is the .SCR packing (bit 60). Bits 78-80 are the depth
             // compare and the .F16 precision field (Mesa NAK, sm70_encode.rs); bit 91 has no
@@ -2870,10 +3064,10 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
             if ((insn.words[1] & ~0x3fffU) != (array ? 0xb0000000U : 0x30000000U) ||
                 (insn.words[2] & ~0x05803fffU) != 0x081e0000U || offset_mode == 3 ||
                 insn.Bits(96, 9) || handle == ~0U || handle == 255 || count == 0 ||
-                (a != 255 && a + in_a > 216) ||
-                (operands > in_a && b != 255 && b + (operands - in_a) > 216) ||
-                (dest != 255 && dest + first > 216) ||
-                (count > 2 && second != 255 && second + count - 2 > 216))
+                (a != 255 && a + in_a > scratch_limit) ||
+                (operands > in_a && b != 255 && b + (operands - in_a) > scratch_limit) ||
+                (dest != 255 && dest + first > scratch_limit) ||
+                (count > 2 && second != 255 && second + count - 2 > scratch_limit))
                 return fail(index, "native uniform-handle texture gather mode");
             const auto copy = [&](u32 target, u32 source) {
                 emit(0x5c98000000000000ULL | predicate | target | (u64{15} << 39) | (u64{source} << 20));
@@ -2909,7 +3103,7 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
             const u32 in_a = (operands + 1U) / 2U;
             const u32 mask = insn.Bits(72, 4), second = insn.Bits(64, 8);
             const u32 count = static_cast<u32>(std::popcount(mask)), first = std::min(count, 2U);
-            const u32 limit = uses_uniform_bank ? 216U : 246U;
+            const u32 limit = scratch_limit;
             if (coords == 0 || !insn.Bits(59, 1) || !insn.Bits(60, 1) || insn.Bits(40, 19) ||
                 offset_mode == 3 || (dimension == 3 && offset_mode != 0) || operands > 4 ||
                 insn.Bits(79, 2) || insn.Bits(81, 3) != 7 || insn.Bits(84, 3) >= 6 ||
@@ -2951,9 +3145,9 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
             if ((insn.words[1] & ~0x3fffU) != 0x30000000U ||
                 (insn.words[2] & ~0x04800fffU) != 0x081e0000U || insn.Bits(96, 9) ||
                 handle == ~0U || handle == 255 ||
-                (a != 255 && a >= 216) || (b != 255 && b >= 216) || count == 0 ||
-                (dest != 255 && (dest + first > 216 || (first > 1 && (dest & 1)))) ||
-                (count > 2 && second != 255 && (second + count - 2 > 216 ||
+                (a != 255 && a >= scratch_limit) || (b != 255 && b >= scratch_limit) || count == 0 ||
+                (dest != 255 && (dest + first > scratch_limit || (first > 1 && (dest & 1)))) ||
+                (count > 2 && second != 255 && (second + count - 2 > scratch_limit ||
                                                 (count == 4 && (second & 1)))))
                 goto native_texture_operand_list;
             const auto copy = [&](u32 target, u32 source) {
@@ -2981,7 +3175,7 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
                 const bool scalar = insn.Bits(60, 1);
                 const u32 mask = insn.Bits(72, 4), lod = insn.Bits(87, 3);
                 const u32 second = insn.Bits(64, 8), count = std::popcount(mask);
-                const u32 limit = uses_uniform_bank ? 216U : 246U;
+                const u32 limit = scratch_limit;
                 if ((insn.words[1] & ~0xffU) != (scalar ? 0x78000000U : 0x68000000U) ||
                     (insn.words[2] & ~(0x07800fffU)) != 0x001e0000 ||
                     (mask != 1 && mask != 3 && mask != 7 && mask != 15) ||
@@ -3022,9 +3216,9 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
             const u32 mask = insn.Bits(72, 4), sample_dest = insn.Bits(64, 8);
             const u32 count = static_cast<u32>(std::popcount(mask));
             if ((insn.words[2] & ~0x04000fffU) != 0x001e0000U || insn.Bits(96, 9) || count == 0 ||
-                (tex_u != 255 && tex_u >= 216) || (tex_v != 255 && tex_v >= 216) ||
+                (tex_u != 255 && tex_u >= scratch_limit) || (tex_v != 255 && tex_v >= scratch_limit) ||
                 descriptor == 255 ||
-                (sample_dest != 255 && sample_dest + count > 216))
+                (sample_dest != 255 && sample_dest + count > scratch_limit))
                 return fail(index, "native per-lane bindless sample mode");
             const auto copy = [&](u32 target, u32 source) {
                 emit(0x5c98000000000000ULL | predicate | target | (u64{15} << 39) |
@@ -3079,7 +3273,7 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
                     if (i < in_a) return source_a == 255 ? 255U : source_a + i;
                     return source_b == 255 ? 255U : source_b + (i - in_a);
                 };
-                const u32 limit = uses_uniform_bank ? 216U : 246U;
+                const u32 limit = scratch_limit;
                 const u32 components = static_cast<u32>(std::popcount(mask));
                 const u32 low_count = insn.Bits(79, 1) ? (split ? 1U : (components + 1) / 2) :
                                       split ? std::min(components, 2U) : components;
@@ -3148,7 +3342,7 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
                 break;
             }
             // Register numbers from here on are scratch (uniform registers live from 216 on).
-            const u32 reserved_register = uses_uniform_bank ? 216U : 246U;
+            const u32 reserved_register = scratch_limit;
             // A texture from a second descriptor bank (a native program may sample from several):
             // load its handle into R246 and sample bindless (TEX.B takes the handle first in its
             // meta registers, then LOD, offsets and depth reference).
@@ -3522,7 +3716,7 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
             const u32 handle_reg = uniform_register(insn.Bits(40, 6));
             constexpr std::array<u32, 8> coordinate_count{1, 2, 3, 3, 2, 3, 0, 4};
             constexpr std::array<u32, 8> maxwell_type{0, 2, 4, 6, 1, 3, 0, 7};
-            const u32 reg_limit = uses_uniform_bank ? 216U : 246U;
+            const u32 reg_limit = scratch_limit;
             // The same control bits as the 2D form above (Mesa NAK, sm70_encode.rs): no .NDV (77),
             // no .F16 result (79-80), no fault predicate (81-83), the normal eviction priority
             // (84-86), the uniform handle (91), and nothing in the bits no texture form uses
@@ -3706,7 +3900,7 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
             if (width == 5 || width == 6) {
                 const u32 count = 1U << (width - 4);
                 const u32 first = store ? data : static_cast<u32>(dest);
-                const u32 scratch = uses_uniform_bank ? 216U : 246U;
+                const u32 scratch = scratch_limit;
                 if ((!uniform && address != 255 && address >= scratch) ||
                     (store ? insn.Bits(16, 8) != 0 : (!uniform && data != 0)) ||
                     (first == 255 ? !store : ((first & (count - 1)) || first + count > scratch)) ||
@@ -3727,7 +3921,7 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
                          (u64{offset + word * 4} << 20) | (u64{4} << 48));
                 break;
             }
-            const u32 scratch = uses_uniform_bank ? 216U : 246U;
+            const u32 scratch = scratch_limit;
             if ((!uniform && address != 255 && address >= scratch) ||
                 (store && (insn.Bits(16, 8) || (data != 255 && data >= scratch))) ||
                 (!store && ((!uniform && data) || dest >= scratch)) || width > 4 ||
@@ -3898,6 +4092,17 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
                  (u64{insn.words[1] << 8} << 20) | (u64{insn.Bits(73, 1)} << 48));
             break;
         }
+        case 0x21a: { // SGXT Rd, Ra, Rb: register width clamped to 32, BFE at position 0
+            if ((insn.words[2] & ~0x200U) || insn.words[1] > 255 || dest >= 255)
+                return fail(index, "native sign extend register mode");
+            const u32 width = insn.Bits(32, 8);
+            mov_imm(251, 32);
+            emit(0x5c20000000000000ULL | predicate | 250 | (u64{width} << 8) | (u64{251} << 20) | (u64{7} << 39));
+            emit(0x3848000000000000ULL | predicate | 250 | (u64{250} << 8) | (u64{8} << 20));
+            emit(base(0x5c00000000000000ULL) | (u64{insn.Bits(24, 8)} << 8) |
+                 (u64{250} << 20) | (u64{insn.Bits(73, 1)} << 48));
+            break;
+        }
         case 0x226: {
             const u32 a = insn.Bits(24, 8), b = insn.Bits(32, 8), c = insn.Bits(64, 8);
             if ((insn.words[2] & ~0x6ffU) || (insn.words[1] & ~0xffU) || dest >= 246)
@@ -3939,6 +4144,17 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
                  (u64{insn.Bits(75, 1)} << 39));
             break;
         }
+        case 0x499: { // USHF.L[.W].U32.HI URd, URZ, URc, imm (high word of imm:0 << URc)
+            const u32 dst = uniform_register(insn.Bits(16, 8));
+            const u32 shift = uniform_register(insn.Bits(64, 8));
+            if (dst == ~0U || dst == 255 || shift == ~0U || native_predicate != 7 ||
+                insn.Bits(24, 8) != 63 || (insn.words[2] & ~0x8ffU) != 0x08010600)
+                return fail(index, "native uniform funnel shift immediate mode");
+            mov_imm(250, insn.words[1]);
+            emit(0x5c48000000000000ULL | predicate | dst | (u64{250} << 8) | (u64{shift} << 20) |
+                 (u64{insn.Bits(75, 1)} << 39));
+            break;
+        }
         case 0x805: { // CS2R SRZ
             if (insn.Bits(72, 8) != 255 || !insn.Bits(80, 1) || dest >= 249) return fail(index, "native special-register read");
             mov_imm(static_cast<u32>(dest), 0);
@@ -3968,13 +4184,13 @@ case 0x311: { // F2I.FTZ.U64.TRUNC, per nvdisasm: Maxwell's F2I gives 32 bits, s
                  (u64{insn.Bits(78, 2)} << 39));
             break;
         }
-        case 0x207: case 0x807: case 0xa07: { // Bitwise SEL
+        case 0x207: case 0x807: case 0xa07: case 0xc07: { // Bitwise SEL (0xc07: uniform register b)
             const u32 a = operand(0, false), b = operand(1, false);
             emit(base(0x5ca0000000000000ULL) | (u64{a} << 8) | (u64{b} << 20) |
                 (u64{insn.Bits(87, 3)} << 39) | (u64{insn.Bits(90, 1)} << 42));
             break;
         }
-        case 0x208: case 0x808: case 0xa08: { // FSEL: the sources keep their .NEG/.ABS
+        case 0x208: case 0x808: case 0xa08: case 0xc08: { // FSEL: the sources keep their .NEG/.ABS (0xc08: uniform register b)
             const u32 a = operand(0), b = operand(1);
             emit(base(0x5ca0000000000000ULL) | (u64{a} << 8) | (u64{b} << 20) |
                 (u64{insn.Bits(87, 3)} << 39) | (u64{insn.Bits(90, 1)} << 42));

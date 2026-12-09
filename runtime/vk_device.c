@@ -11,6 +11,8 @@
 #include "game_profile.h"
 #include "host.h"
 #include "vk.h"
+#include "vk_dlaa.h"
+#include "vk_xess.h"
 #include "platform/platform.h"
 
 static VkCtx g_vk;
@@ -80,6 +82,7 @@ static int create_instance(void) {
         } else utils = 0;
     }
     if (utils) ext[n_ext++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+    vk_dlaa_instance_exts(ext, &n_ext, (uint32_t)(sizeof ext / sizeof *ext));
     g_vk.debug_utils = utils;
     const char *app_name = game_profile()->display_name;
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -256,7 +259,7 @@ static int create_device(void) {
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
     VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
-    const char *ext[48];
+    const char *ext[64];
     uint32_t n_ext = 0;
     for (size_t i = 0; i < sizeof k_required_ext / sizeof *k_required_ext; i++) ext[n_ext++] = k_required_ext[i];
 
@@ -333,6 +336,8 @@ static int create_device(void) {
         }
     }
     // Graphics pipeline library: chained last so it can be dropped again when vk_caps_gpl declines it.
+    if (g_vk.gpu_is_nvidia && !g_vk.validation)
+        vk_dlaa_device_exts(ep, ne, ext, &n_ext, (uint32_t)(sizeof ext / sizeof *ext));
     void **gpl_link = NULL;
     if (has_ext(ep, ne, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) && has_ext(ep, ne, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
         ext[n_ext++] = VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME;
@@ -381,6 +386,10 @@ static int create_device(void) {
     rt_log("vk: depth bias control %s", g_vk.has_depth_bias_control ? "FORCE_UNORM" : "off");
     if (g_vk.has_address_binding_report && !c->abr.reportAddressBinding) g_vk.has_address_binding_report = 0;
     if (g_vk.has_pipeline_exec_info && !c->pei.pipelineExecutableInfo) g_vk.has_pipeline_exec_info = 0;
+    if (g_vk.has_nv_reflex && !c->pid.presentId) {
+        g_vk.has_nv_reflex = 0;
+        rt_log("vk: Reflex off: VK_KHR_present_id extension present without the presentId feature");
+    }
     g_vk.has_buffer_device_address = c->f12.bufferDeviceAddress;
     g_vk.has_astc_ldr = h->textureCompressionASTC_LDR;
     {
@@ -451,6 +460,8 @@ static void destroy_all(void) {
     gfx_window_release_vk();
     if (g_vk.device) vkDeviceWaitIdle(g_vk.device);
     if (g_vk.device) vk_clear_shutdown(g_vk.device);
+    if (g_vk.device) vk_dlaa_release();
+    if (g_vk.device) vk_xess_release();
     if (g_vk.device) vk_astc_release();
     if (g_vk.device) vk_crumbs_release();
     if (g_vk.timeline) vkDestroySemaphore(g_vk.device, g_vk.timeline, NULL);
@@ -473,7 +484,12 @@ int vk_init(void) {
     plat_mutex_lock(&g_lock);
     if (!g_ready) {
         memset(&g_vk, 0, sizeof g_vk);
-        if (create_instance() && pick_device() && create_device()) { g_ready = 1; vk_headroom_start(); }
+        if (create_instance() && pick_device() && create_device()) {
+            g_ready = 1;
+            vk_headroom_start();
+            vk_dlaa_init();
+            vk_xess_init();
+        }
         else destroy_all();
     }
     int ok = g_ready;
@@ -636,3 +652,18 @@ int vk_gpu_is_rx9000(void) { return g_ready && g_vk.gpu_is_rx9000; }
 int vk_gpu_is_intel(void) { return g_ready && g_vk.gpu_is_intel; }
 int vk_gpu_is_intel_arc(void) { return g_ready && g_vk.gpu_is_intel_arc; }
 int vk_has_amd_antilag(void) { return g_ready && g_vk.has_amd_antilag; }
+
+void vk_gpu_driver_str(char *out, size_t cap) {
+    if (!out || !cap) return;
+    if (!g_ready) { out[0] = 0; return; }
+    uint32_t v = g_vk.props.driverVersion;
+    uint32_t api = g_vk.props.apiVersion;
+    char drv[48];
+    if (g_vk.props.vendorID == 0x10de)
+        snprintf(drv, sizeof drv, "%u.%02u", v >> 22, (v >> 14) & 0xffu);
+    else if (g_vk.props.vendorID == 0x8086)
+        snprintf(drv, sizeof drv, "%u.%u", v >> 14, v & 0x3fffu);
+    else
+        snprintf(drv, sizeof drv, "%u.%u.%u", VK_API_VERSION_MAJOR(v), VK_API_VERSION_MINOR(v), VK_API_VERSION_PATCH(v));
+    snprintf(out, cap, "Driver %s · Vulkan %u.%u", drv, VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api));
+}

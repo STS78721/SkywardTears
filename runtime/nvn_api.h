@@ -90,6 +90,7 @@ extern GfxStats gfx_counters;                              // behind gfx_stats()
 // at the same pool memory without registering them again, so a registered serial that was finalized since resolves here.
 int nvn_tex_live_at(const void *mem, tex_t *out);
 // Byte offset of a view's first level and layer inside the texture storage (nvnTextureGetViewOffset); v may be NULL.
+void nvn_sleep_until(uint64_t deadline);
 uint64_t nvn_tex_view_offset(const tex_t *t, const view_t *v);
 
 // ---- nvn_api_cmd.c, nvn_ext.c: command buffers and their replay contract
@@ -99,6 +100,7 @@ uint64_t nvn_tex_view_offset(const tex_t *t, const view_t *v);
 // immutable host copies that live for the run, one per tex_t.serial. Deferred binds and pushes (payload src != 0)
 // hold the source data read at submit (nvn_submit_prepare). Payloads of the ops nvn_obj.h does not define:
 typedef struct { volatile uint32_t *val; uint32_t mode, value; } p_signal_event;   // OP_SIGNAL_EVENT; mode: NVNeventSignalMode
+typedef struct { volatile uint32_t *val; uint32_t mode, value; } p_wait_event;     // OP_WAIT_EVENT; mode: NVNeventWaitMode
 typedef struct { uint64_t type, addr; } p_report_counter;  // OP_REPORT_COUNTER: NVNcounterType, NVNcounterData address
 typedef struct { uint64_t type; } p_reset_counter;         // OP_RESET_COUNTER
 typedef struct { uint64_t src, dst, size; } p_copy_b2b;    // OP_COPY_B2B: GPU addresses
@@ -135,6 +137,7 @@ int nvn_handle_live(uint64_t handle);                      // 1 while the handle
 uint64_t nvn_handle_bytes(uint64_t handle);                // bytes of the copy, OP_BEGIN to OP_END; 0 if not live
 uint64_t nvn_submit_count(void);                           // QueueSubmitCommands calls so far
 void nvn_submit_fence_syncs(const uint64_t *handles, int n, uint64_t fence);
+void nvn_event_wake(void);                                 // wake WaitEvent waiters after CPU or GPU event signal
 const char *nvn_op_name(uint32_t op);                      // "DRAW_IDX", ...; "?" past OP_COUNT_
 // MemoryPoolInvalidateMappedRange: the CPU is about to read pool storage the GPU wrote. Weak no-op in nvn_ext.c; a back
 // end that renders into host-side copies defines it and writes them back.

@@ -89,6 +89,7 @@ static void event_cb(void *arg) {
     EventWrite *e = arg;
     if (e->mode == NVN_EVENT_SIGNAL_MODE_ADD) __atomic_fetch_add(e->val, e->value, __ATOMIC_RELEASE);
     else __atomic_store_n(e->val, e->value, __ATOMIC_RELEASE);
+    nvn_event_wake();
     free(e);
 }
 
@@ -111,7 +112,9 @@ static void write_counter(uint64_t addr, uint64_t counter) {
 typedef struct { uint64_t addr, submitted_ticks; } CounterWrite;
 static void counter_cb(void *arg) {
     CounterWrite *w = arg;
-    if (!rt_game_version) write_counter_at(w->addr, 0, w->submitted_ticks);
+    const RtGameProfile *gp = game_profile();
+    int is_totk = gp && gp->short_name && !strcmp(gp->short_name, "totk");
+    if (!rt_game_version && !is_totk) write_counter_at(w->addr, 0, w->submitted_ticks);
     else write_counter(w->addr, 0);
     free(w);
 }
@@ -432,10 +435,11 @@ static int sub_resolve(const tex_t *t, const view_t *v, int has_v, const NVNcopy
     s->level = has_v && v->set_levels ? v->base_level : 0;
     s->layer0 = has_v && v->set_layers ? v->min_layer : 0;
     uint32_t lw = max1(img->width >> s->level), lh = max1(img->height >> s->level);
-    s->x = r->xoffset, s->y = r->yoffset, s->z = r->zoffset;
+    int k = img->scale > 1 ? img->scale : 1;
+    s->x = r->xoffset * k, s->y = r->yoffset * k, s->z = r->zoffset;
     s->nz = r->depth > 0 ? (uint32_t)r->depth : 1;
-    s->w = r->width > 0 ? (uint32_t)r->width : defaults_to_level ? (s->x < (int32_t)lw ? lw - (uint32_t)s->x : 0) : 0;
-    s->h = r->height > 0 ? (uint32_t)r->height : defaults_to_level ? (s->y < (int32_t)lh ? lh - (uint32_t)s->y : 0) : 0;
+    s->w = r->width > 0 ? (uint32_t)r->width * (uint32_t)k : defaults_to_level ? (s->x < (int32_t)lw ? lw - (uint32_t)s->x : 0) : 0;
+    s->h = r->height > 0 ? (uint32_t)r->height * (uint32_t)k : defaults_to_level ? (s->y < (int32_t)lh ? lh - (uint32_t)s->y : 0) : 0;
     int is3d = img->type == VK_IMAGE_TYPE_3D;
     uint32_t layers = is3d ? 1 : (uint32_t)s->z + s->nz, first = is3d ? 0 : s->layer0;
     if (s->level >= img->levels || s->x < 0 || s->y < 0 || s->z < 0 || !s->w || !s->h ||
@@ -491,6 +495,10 @@ static int buffer_side(const VkExec *ex, const Sub *s, uint64_t addr, uint64_t *
 static void copy_buffer_image(VkExec *ex, const p_copy_b2t *p, int to_image) {
     Sub s;
     if (!sub_resolve(p->tex, &p->view, p->has_view, &p->r, 1, to_image, &s)) return;
+    if (s.img->scale > 1) {
+        warn_once(W_REGION, "buffer copy of a shadow map enlarged by TOTK_SHADOW_SCALE: skipped");
+        return;
+    }
     uint64_t size;
     VkBufferImageCopy c;
     VkMemSpan m;

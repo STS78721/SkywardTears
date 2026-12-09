@@ -18,6 +18,10 @@
 
 #include "platform.h"
 
+// Hybrid laptops: the drivers read these exports of the executable when it starts and run it on the dedicated GPU.
+__declspec(dllexport) DWORD NvOptimusEnablement = 1;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+
 _Static_assert(sizeof(PlatMutex) == sizeof(SRWLOCK), "PlatMutex holds an SRWLOCK");
 _Static_assert(sizeof(PlatCond) == sizeof(CONDITION_VARIABLE), "PlatCond holds a CONDITION_VARIABLE");
 
@@ -226,6 +230,89 @@ uint32_t plat_cpu_usable(void) {
     return plat_cpu_count();
 }
 
+// ---- performance cores of a hybrid CPU
+// On a hybrid CPU with >= PC_MIN_CORES physical P-cores, frame-critical threads prefer P-cores so they do not stall on
+// E-cores. Nothing is selected on uniform CPUs, when affinity already restricts core types, or with < 4 physical P-cores.
+#define PC_MIN_CORES 4
+static ULONG *pc_ids;   // the CPU set ids of the allowed P-core logical processors; NULL: none selected
+static ULONG pc_n;
+
+int plat_perf_core_setup(char *why, size_t n) {
+    ULONG len = 0;
+    GetSystemCpuSetInformation(NULL, 0, &len, GetCurrentProcess(), 0);
+    uint8_t *buf = len ? malloc(len) : NULL;
+    if (!buf || !GetSystemCpuSetInformation((PSYSTEM_CPU_SET_INFORMATION)buf, len, &len, GetCurrentProcess(), 0)) {
+        free(buf);
+        snprintf(why, n, "no CPU set information (error %lu)", GetLastError());
+        return 0;
+    }
+    DWORD_PTR proc = 0, sys = 0;
+    int filter = GetActiveProcessorGroupCount() == 1 && GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys) && proc;
+    int lo = 255, hi = -1, all = 0;
+    for (ULONG off = 0; off < len;) {
+        SYSTEM_CPU_SET_INFORMATION *i = (SYSTEM_CPU_SET_INFORMATION *)(buf + off);
+        if (!i->Size) break;
+        if (i->Type == CpuSetInformation) {
+            int ec = i->CpuSet.EfficiencyClass;
+            lo = ec < lo ? ec : lo, hi = ec > hi ? ec : hi, all++;
+        }
+        off += i->Size;
+    }
+    if (!all || hi <= lo) {
+        free(buf);
+        snprintf(why, n, "not a hybrid CPU (%d logical processors, one efficiency class)", all);
+        return 0;
+    }
+    ULONG *ids = calloc((size_t)all, sizeof *ids);
+    uint16_t *cores = calloc((size_t)all, sizeof *cores);
+    int np = 0, ne = 0, ok_p = 0, ok_e = 0, nc = 0;
+    for (ULONG off = 0; ids && cores && off < len;) {
+        SYSTEM_CPU_SET_INFORMATION *i = (SYSTEM_CPU_SET_INFORMATION *)(buf + off);
+        if (!i->Size) break;
+        if (i->Type == CpuSetInformation) {
+            int perf = i->CpuSet.EfficiencyClass > lo;
+            int allowed = !filter || (i->CpuSet.Group == 0 && i->CpuSet.LogicalProcessorIndex < 64 &&
+                                      (proc >> i->CpuSet.LogicalProcessorIndex) & 1);
+            perf ? np++ : ne++;
+            if (allowed) perf ? ok_p++ : ok_e++;
+            if (allowed && perf) {
+                ids[pc_n++] = i->CpuSet.Id;
+                uint16_t key = (uint16_t)(i->CpuSet.Group << 8 | i->CpuSet.CoreIndex);
+                int k = 0;
+                while (k < nc && cores[k] != key) k++;
+                if (k == nc) cores[nc++] = key;
+            }
+        }
+        off += i->Size;
+    }
+    int counted = ids && cores;
+    free(buf);
+    free(cores);
+    if (!counted || !ok_p || !ok_e) {
+        free(ids);
+        pc_n = 0;
+        snprintf(why, n, "hybrid CPU, %d P-core + %d E-core logical processors; the affinity allows %d + %d, so it decides",
+                 np, ne, ok_p, ok_e);
+        return 0;
+    }
+    if (nc < PC_MIN_CORES) {
+        free(ids);
+        pc_n = 0;
+        snprintf(why, n, "hybrid CPU, %d P-core + %d E-core logical processors on %d P-cores, fewer than %d", np, ne, nc,
+                 PC_MIN_CORES);
+        return 0;
+    }
+    pc_ids = ids;
+    snprintf(why, n, "hybrid CPU, %d P-core + %d E-core logical processors%s", np, ne,
+             ok_p != np || ok_e != ne ? " (affinity-limited)" : "");
+    return (int)pc_n;
+}
+
+int plat_thread_perf_core(void) {
+    if (!pc_ids) return -1;
+    return SetThreadSelectedCpuSets(GetCurrentThread(), pc_ids, pc_n) ? 1 : 0;
+}
+
 // PLAT_PRIO_* are the THREAD_PRIORITY_* values.
 void plat_thread_priority(int prio) { SetThreadPriority(GetCurrentThread(), prio); }
 void plat_thread_set_priority(PlatThread *t, int prio) { SetThreadPriority(t->h, prio); }
@@ -255,6 +342,29 @@ uint64_t plat_counter_hz(void) { return qpc_freq(); }
 
 // The default timer tick is 15.6 ms; a 1 ms wait would cost a full tick.
 void plat_timer_1ms(void) { timeBeginPeriod(1); }
+
+// Opt out of Windows EcoQoS power throttling and background timer-resolution throttling, and boost process/MMCSS priority.
+int plat_power_full(void) {
+    PROCESS_POWER_THROTTLING_STATE s = {
+        .Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        .ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        .StateMask = 0};
+    int ok = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &s, sizeof s) ? 1 : 0;
+    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+    HMODULE avrt = LoadLibraryW(L"avrt.dll");
+    if (avrt) {
+        typedef HANDLE (WINAPI *AvSetCharsFn)(LPCWSTR, LPDWORD);
+        typedef BOOL (WINAPI *AvSetPrioFn)(HANDLE, int);
+        AvSetCharsFn set_chars = (AvSetCharsFn)GetProcAddress(avrt, "AvSetMmThreadCharacteristicsW");
+        AvSetPrioFn set_prio = (AvSetPrioFn)GetProcAddress(avrt, "AvSetMmThreadPriority");
+        if (set_chars) {
+            DWORD taskIndex = 0;
+            HANDLE hTask = set_chars(L"Games", &taskIndex);
+            if (hTask && set_prio) set_prio(hTask, 2 /* AVRT_PRIORITY_HIGH */);
+        }
+    }
+    return ok;
+}
 
 static PlatScale qpc_ns;   // set before main, so no thread reads it half written
 
@@ -1195,10 +1305,230 @@ void *plat_lib_open(const char *name) {
     wchar_t w[WPATH];
     if (!widen(name, w, WPATH)) return NULL;
     int bare = !wcschr(w, L'\\') && !wcschr(w, L'/');
-    return (void *)LoadLibraryExW(w, NULL, bare ? LOAD_LIBRARY_SEARCH_SYSTEM32 : 0);
+    HMODULE m = LoadLibraryExW(w, NULL, bare ? LOAD_LIBRARY_SEARCH_SYSTEM32 : 0);
+    if (!m && bare) m = LoadLibraryW(w);
+    return (void *)m;
+}
+
+void *plat_lib_open_wide(const wchar_t *wpath) {
+    if (!wpath || !wpath[0]) return NULL;
+    HMODULE m = LoadLibraryExW(wpath, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!m) m = LoadLibraryW(wpath);
+    return (void *)m;
 }
 
 void *plat_lib_sym(void *lib, const char *name) { return lib ? (void *)GetProcAddress((HMODULE)lib, name) : NULL; }
+
+void plat_lib_error(char *out, size_t cap) { snprintf(out, cap, "error %lu", GetLastError()); }
+
+int plat_exe_dir_wide(wchar_t *out, size_t cap) {
+    DWORD len = GetModuleFileNameW(NULL, out, (DWORD)cap);
+    if (!len || len >= cap) return 0;
+    while (len && out[len - 1] != L'\\' && out[len - 1] != L'/') len--;
+    out[len] = 0;
+    return len != 0;
+}
+
+int plat_ngx_core_path(char *out, size_t cap) {
+    // Check game directory first for local NGX proxy (_nvngx.dll or nvngx.dll)
+    wchar_t edir[WPATH];
+    if (plat_exe_dir_wide(edir, WPATH)) {
+        char ed[PLAT_PATH_MAX];
+        if (WideCharToMultiByte(CP_UTF8, 0, edir, -1, ed, (int)sizeof ed, NULL, NULL)) {
+            char local_proxy[PLAT_PATH_MAX];
+            snprintf(local_proxy, sizeof local_proxy, "%s_nvngx.dll", ed);
+            DWORD a = GetFileAttributesA(local_proxy);
+            if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY))
+                return snprintf(out, cap, "%s", local_proxy) < (int)cap;
+            snprintf(local_proxy, sizeof local_proxy, "%snvngx.dll", ed);
+            a = GetFileAttributesA(local_proxy);
+            if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY))
+                return snprintf(out, cap, "%s", local_proxy) < (int)cap;
+        }
+    }
+    wchar_t dir[WPATH];
+    DWORD n = sizeof dir;
+    char d[PLAT_PATH_MAX];
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\NVIDIA Corporation\\Global\\NGXCore", L"FullPath", RRF_RT_REG_SZ,
+                     NULL, dir, &n) != ERROR_SUCCESS ||
+        !WideCharToMultiByte(CP_UTF8, 0, dir, -1, d, (int)sizeof d, NULL, NULL))
+        return 0;
+    return snprintf(out, cap, "%s\\_nvngx.dll", d) < (int)cap;
+}
+
+typedef DWORD(WINAPI *GetFileVersionInfoSizeW_t)(LPCWSTR, LPDWORD);
+typedef BOOL(WINAPI *GetFileVersionInfoW_t)(LPCWSTR, DWORD, DWORD, LPVOID);
+typedef BOOL(WINAPI *VerQueryValueW_t)(LPCVOID, LPCWSTR, LPVOID *, PUINT);
+static struct {
+    INIT_ONCE once;
+    GetFileVersionInfoSizeW_t size_fn;
+    GetFileVersionInfoW_t get_fn;
+    VerQueryValueW_t query_fn;
+} ver_api = {INIT_ONCE_STATIC_INIT};
+
+static BOOL CALLBACK ver_api_load(INIT_ONCE *o, void *p, void **c) {
+    (void)o, (void)p, (void)c;
+    HMODULE l = plat_lib_open("version.dll");
+    if (!l) return TRUE;
+    GetFileVersionInfoSizeW_t s = (GetFileVersionInfoSizeW_t)(void *)GetProcAddress(l, "GetFileVersionInfoSizeW");
+    GetFileVersionInfoW_t g = (GetFileVersionInfoW_t)(void *)GetProcAddress(l, "GetFileVersionInfoW");
+    VerQueryValueW_t q = (VerQueryValueW_t)(void *)GetProcAddress(l, "VerQueryValueW");
+    if (s && g && q) ver_api.size_fn = s, ver_api.get_fn = g, ver_api.query_fn = q;
+    return TRUE;
+}
+
+int plat_file_version_wide(const wchar_t *wpath, char *out, size_t cap) {
+    if (out && cap) out[0] = 0;
+    if (!wpath || !wpath[0] || !out || !cap) return 0;
+    InitOnceExecuteOnce(&ver_api.once, ver_api_load, NULL, NULL);
+    if (!ver_api.size_fn) return 0;
+    DWORD handle = 0;
+    DWORD sz = ver_api.size_fn(wpath, &handle);
+    if (!sz || sz > (1u << 20)) return 0;
+    void *buf = malloc(sz);
+    if (!buf) return 0;
+    int ok = 0;
+    if (ver_api.get_fn(wpath, 0, sz, buf)) {
+        VS_FIXEDFILEINFO *fi = NULL;
+        UINT len = 0;
+        if (ver_api.query_fn(buf, L"\\", (LPVOID *)&fi, &len) && fi && len >= sizeof *fi) {
+            unsigned maj = HIWORD(fi->dwFileVersionMS);
+            unsigned min = LOWORD(fi->dwFileVersionMS);
+            unsigned bld = HIWORD(fi->dwFileVersionLS);
+            unsigned rev = LOWORD(fi->dwFileVersionLS);
+            if (maj || min || bld || rev) {
+                if (rev) snprintf(out, cap, "%u.%u.%u.%u", maj, min, bld, rev);
+                else if (bld) snprintf(out, cap, "%u.%u.%u", maj, min, bld);
+                else snprintf(out, cap, "%u.%u", maj, min);
+                ok = 1;
+            }
+        }
+    }
+    free(buf);
+    return ok;
+}
+
+int plat_file_version(const char *path, char *out, size_t cap) {
+    if (out && cap) out[0] = 0;
+    if (!path || !path[0]) return 0;
+    wchar_t w[WPATH];
+    return widen(path, w, WPATH) ? plat_file_version_wide(w, out, cap) : 0;
+}
+
+int plat_module_version(const char *mod_name, char *out, size_t cap) {
+    if (out && cap) out[0] = 0;
+    if (!mod_name || !mod_name[0] || !out || !cap) return 0;
+    wchar_t wname[256];
+    if (!widen(mod_name, wname, 256)) return 0;
+    HMODULE h = GetModuleHandleW(wname);
+    if (!h) return 0;
+    wchar_t wpath[WPATH];
+    DWORD n = GetModuleFileNameW(h, wpath, WPATH);
+    if (!n || n >= WPATH) return 0;
+    return plat_file_version_wide(wpath, out, cap);
+}
+
+static int wcsistr_has(const wchar_t *hay, const wchar_t *needle) {
+    if (!hay || !needle || !needle[0]) return 0;
+    size_t nl = wcslen(needle);
+    for (const wchar_t *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nl && p[i] && towlower(p[i]) == towlower(needle[i])) i++;
+        if (i == nl) return 1;
+    }
+    return 0;
+}
+
+int plat_find_loaded_module_version(const char *path_substr, char *out, size_t cap) {
+    if (out && cap) out[0] = 0;
+    if (!path_substr || !path_substr[0] || !out || !cap) return 0;
+    typedef BOOL(WINAPI *EnumMods_t)(HANDLE, HMODULE *, DWORD, LPDWORD);
+    static EnumMods_t enum_mods;
+    static int tried;
+    if (!tried) {
+        tried = 1;
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        if (k32) enum_mods = (EnumMods_t)(void *)GetProcAddress(k32, "K32EnumProcessModules");
+        if (!enum_mods) {
+            HMODULE ps = plat_lib_open("psapi.dll");
+            if (ps) enum_mods = (EnumMods_t)(void *)GetProcAddress(ps, "EnumProcessModules");
+        }
+    }
+    if (!enum_mods) return 0;
+    wchar_t wsub[256];
+    if (!widen(path_substr, wsub, 256)) return 0;
+    HMODULE mods[1024];
+    DWORD needed = 0;
+    if (!enum_mods(GetCurrentProcess(), mods, sizeof mods, &needed)) return 0;
+    DWORD count = needed / sizeof(HMODULE);
+    if (count > 1024) count = 1024;
+    wchar_t wpath[WPATH];
+    for (DWORD i = 0; i < count; i++) {
+        DWORD n = GetModuleFileNameW(mods[i], wpath, WPATH);
+        if (n > 0 && n < WPATH && wcsistr_has(wpath, wsub)) {
+            if (plat_file_version_wide(wpath, out, cap)) return 1;
+        }
+    }
+    return 0;
+}
+
+static int scan_ngx_ota_dir(const wchar_t *root, char *out, size_t cap) {
+    wchar_t pat[WPATH];
+    if (_snwprintf(pat, WPATH, L"%ls\\*", root) < 0) return 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    unsigned long best_num = 0;
+    wchar_t best_dir[64] = {0};
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] >= L'0' && fd.cFileName[0] <= L'9') {
+            unsigned long v = wcstoul(fd.cFileName, NULL, 10);
+            if (v > best_num) {
+                best_num = v;
+                wcsncpy(best_dir, fd.cFileName, 63);
+                best_dir[63] = 0;
+            }
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    if (!best_num) return 0;
+    // Check files\*\nvngx_dlss.dll or files\*.bin inside the newest version directory
+    wchar_t fdir[WPATH];
+    if (_snwprintf(fdir, WPATH, L"%ls\\%ls\\files\\*", root, best_dir) < 0) return 0;
+    h = FindFirstFileW(fdir, &fd);
+    int ok = 0;
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.cFileName[0] == L'.') continue;
+            wchar_t full[WPATH];
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (_snwprintf(full, WPATH, L"%ls\\%ls\\files\\%ls\\nvngx_dlss.dll", root, best_dir, fd.cFileName) > 0)
+                    ok = plat_file_version_wide(full, out, cap);
+            } else if (wcsistr_has(fd.cFileName, L".dll") || wcsistr_has(fd.cFileName, L".bin")) {
+                if (_snwprintf(full, WPATH, L"%ls\\%ls\\files\\%ls", root, best_dir, fd.cFileName) > 0)
+                    ok = plat_file_version_wide(full, out, cap);
+            }
+        } while (!ok && FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    return ok;
+}
+
+int plat_ngx_dlss_ota_version(char *out, size_t cap) {
+    if (out && cap) out[0] = 0;
+    if (!out || !cap) return 0;
+    wchar_t pd[WPATH];
+    DWORD n = GetEnvironmentVariableW(L"ProgramData", pd, WPATH);
+    if (!n || n >= WPATH) wcscpy(pd, L"C:\\ProgramData");
+    wchar_t root[WPATH];
+    if (_snwprintf(root, WPATH, L"%ls\\NVIDIA\\NGX\\models\\dlss_override\\versions", pd) > 0 &&
+        scan_ngx_ota_dir(root, out, cap))
+        return 1;
+    if (_snwprintf(root, WPATH, L"%ls\\NVIDIA\\NGX\\models\\dlss\\versions", pd) > 0 &&
+        scan_ngx_ota_dir(root, out, cap))
+        return 1;
+    return 0;
+}
 
 // ---- machine load: GetSystemTimes for the CPU, PDH (pdh.dll, loaded on first use) for the thermal zones and the GPU
 // engine and adapter memory counters that Task Manager reads.
@@ -1467,4 +1797,84 @@ long plat_child_read(PlatChild *c, void *buf, size_t cap) {
     DWORD got = 0;
     if (!ReadFile(c->out, buf, (DWORD)cap, &got, NULL)) return -1;
     return (long)got;
+}
+
+// ---- restart and detached process launch
+#define RESTART_WAIT "TOTK_RESTART_WAIT"
+
+static uint64_t process_created(HANDLE h) {
+    FILETIME c, e, k, u;
+    return GetProcessTimes(h, &c, &e, &k, &u) ? ((uint64_t)c.dwHighDateTime << 32 | c.dwLowDateTime) : 0;
+}
+
+int plat_restart(void) {
+    char wait[48];
+    snprintf(wait, sizeof wait, "%lu.%llu", GetCurrentProcessId(), (unsigned long long)process_created(GetCurrentProcess()));
+    plat_setenv(RESTART_WAIT, wait);
+    STARTUPINFOW si = {.cb = sizeof si};
+    PROCESS_INFORMATION pi;
+    wchar_t *cmd = _wcsdup(GetCommandLineW());
+    BOOL ok = cmd && CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    free(cmd);
+    plat_setenv(RESTART_WAIT, NULL);
+    if (!ok) return 0;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 1;
+}
+
+static size_t quote_arg(const wchar_t *a, wchar_t *out, size_t cap, size_t at) {
+#define PUT(c) do { if (at + 1 < cap) out[at] = (c); at++; } while (0)
+    PUT(L'"');
+    for (const wchar_t *p = a;; p++) {
+        size_t slashes = 0;
+        while (*p == L'\\') p++, slashes++;
+        size_t times = !*p || *p == L'"' ? 2 : 1;
+        for (size_t k = 0; k < slashes * times; k++) PUT(L'\\');
+        if (!*p) break;
+        if (*p == L'"') PUT(L'\\');
+        PUT(*p);
+    }
+    PUT(L'"');
+    PUT(L' ');
+#undef PUT
+    return at;
+}
+
+int plat_spawn(const char *const *argv, const char *cwd) {
+    enum { CMD = 32768 };
+    wchar_t *cmd = calloc(CMD, sizeof *cmd), *arg = malloc(WPATH * sizeof *arg), *dir = malloc(WPATH * sizeof *dir);
+    int ok = cmd && arg && dir && argv[0] && widen(cwd, dir, WPATH);
+    size_t at = 0;
+    for (int i = 0; ok && argv[i]; i++) {
+        ok = widen(argv[i], arg, WPATH);
+        if (ok) at = quote_arg(arg, cmd, CMD, at);
+    }
+    ok = ok && at < CMD && at > 0;
+    if (ok) cmd[at - 1] = 0;
+    STARTUPINFOW si = {.cb = sizeof si};
+    PROCESS_INFORMATION pi;
+    ok = ok && CreateProcessW(NULL, cmd, NULL, NULL, FALSE, DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, NULL, dir, &si, &pi);
+    if (ok) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    free(cmd);
+    free(arg);
+    free(dir);
+    return ok;
+}
+
+int plat_restart_wait(uint32_t timeout_ms) {
+    char v[48];
+    if (!plat_getenv(RESTART_WAIT, v, sizeof v)) return 0;
+    plat_setenv(RESTART_WAIT, NULL);
+    unsigned long pid = 0;
+    unsigned long long created = 0;
+    if (sscanf(v, "%lu.%llu", &pid, &created) != 2) return 0;
+    HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return 0;
+    int r = process_created(h) != created ? 0 : WaitForSingleObject(h, timeout_ms) == WAIT_OBJECT_0 ? 1 : -1;
+    CloseHandle(h);
+    return r;
 }

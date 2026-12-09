@@ -36,6 +36,9 @@ void perf_end(int kind, uint64_t t0);           // counts render-thread time onl
 void perf_replay(uint64_t t0);                  // replay (NVN -> Vulkan recording) time on any thread, waits inside it included
 void perf_replay_thread(void);                  // the calling thread replays for the render thread: perf_end counts its waits
 void perf_main_thread(void);                    // the calling thread is the guest main thread (TOTK_PROFILE_MAIN)
+// Hybrid CPUs: marks a thread every frame goes through as preferring P-cores (main.c, TOTK_PCORE).
+enum { PCORE_MAIN, PCORE_RENDER, PCORE_REPLAY, PCORE_RECORDER, PCORE_PRESENT, PCORE_N };
+void perf_core_thread(int role);
 // Events per 60-frame window: graphics pipelines finished by the background workers, draws skipped while pending,
 // first texture uploads and re-uploads after CPU writes, draws skipped while a shader translates in the background,
 // draws that waited for their pending pipeline and got it, draws into a target the previous frame did not render that
@@ -250,6 +253,11 @@ void fs_init(void);                                        // idempotent; paths 
 void account_uid(uint64_t out[2]);                         // the local user's nn::account::Uid {lo, hi}, persistent in
                                                            // <profile>/account.uid; fs_host.c names save data after it
 
+// ---- play time (playtime.c): <profile>/playtime.txt, written periodically and on exit
+void playtime_init(void);
+void playtime_save(void);
+int playtime_get(uint64_t *total_s, uint64_t *session_s);
+
 // ---- movies (ov_movie.c)
 void movie_tick(Cpu *c);                                   // at every present, on the presenting guest thread: hands
                                                            // decoded movie frames over when due, signals their events
@@ -272,6 +280,11 @@ void res_record_game_surface(uint32_t win_w, uint32_t win_h, int cx, int cy, int
 void res_live_snapshot(unsigned win_sz[2], unsigned crop_sz[2], unsigned out_tgt[2], int *handheld);
 void ff_get_target_resolutions(uint32_t *canvas_w, uint32_t *canvas_h, uint32_t *scene_w, uint32_t *scene_h);
 int res_mtf_lines(void);                                   // NS2_RESOLUTION: MTF frame lines, 0 = the game's own
+int res_preset_scale_pct(const char *preset);              // AAA Quality Preset render scale % (33..100)
+int res_preset_to_lines(const char *preset);               // Switch 2 resolution tier lines (1080/1440/2160) for preset
+int res_upscaler_preset_lines(void);                       // Tier lines derived from NS2_UPSCALER_PRESET
+void res_totkns2_output_size(uint32_t *w, uint32_t *h);    // Switch 2 TotK native output canvas WxH (1080p/1440p/4K)
+float res_totkns2_live_scene_scale(void);                  // Live 3D scene scale (0.333..1.0) from active Quality preset
 void res_mtf_size(uint32_t *w, uint32_t *h);               // chosen internal WxH, or 0,0 when original
 void res_mtf_target(uint32_t *w, uint32_t *h);             // active supersample target (0,0 = none)
 void res_mtf_base(uint32_t *w, uint32_t *h);               // setter's base frame before supersample

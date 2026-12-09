@@ -9,16 +9,20 @@
 // Level and layer start offsets and the block height and depth of a level come from nvn_tex.c; this file only does the
 // addressing inside a level and the copy.
 #include "tex.h"
+#include "game_profile.h"
 #include <string.h>
 
-// Byte offset inside a 64 x 8 GOB in the Switch 2 layout: x[3:0] -> bits 0-3, y[0] -> 4, y[1] -> 5, x[4] -> 6, y[2] -> 7,
-// x[5] -> 8. It is the Switch 1 GOB with bits 5 and 6 swapped (Eglantine, video_core/textures/decoders.cpp,
-// NativeGobOffset, which ChannelState::Init turns on for every nx2 image through EnableNativeTiling).
-static uint32_t gob_off(uint32_t x, uint32_t y) {
+static int use_legacy_gob(const nvn_texdesc *d) {
+    return (d && d->legacy_gob) || game_profile_has(GAME_QUIRK_LEGACY_GOB);
+}
+
+static uint32_t gob_off_mode(uint32_t x, uint32_t y, int legacy) {
+    if (legacy)
+        return (x % 64 / 32) * 256 + (y % 8 / 2) * 64 + (x % 32 / 16) * 32 + (y % 2) * 16 + x % 16;
     return (x % 64 / 32) * 256 + (y % 8 / 4) * 128 + (x % 32 / 16) * 64 + (y % 4 / 2) * 32 + (y % 2) * 16 + x % 16;
 }
 
-uint64_t nvn_bl_offset(uint32_t x, uint32_t y, uint32_t z, uint32_t row_bytes, uint32_t rows, unsigned th, unsigned td) {
+static uint64_t bl_offset_mode(uint32_t x, uint32_t y, uint32_t z, uint32_t row_bytes, uint32_t rows, unsigned th, unsigned td, int legacy) {
     uint32_t bh = 1u << th, bd = 1u << td;
     uint64_t gobs_x = (row_bytes + 63) / 64, blocks_y = (rows + 8 * bh - 1) / (8 * bh);
     uint64_t block = 512ull * bh * bd;                                  // bytes in one block
@@ -26,7 +30,11 @@ uint64_t nvn_bl_offset(uint32_t x, uint32_t y, uint32_t z, uint32_t row_bytes, u
          + (y / (8 * bh)) * gobs_x * block                             // which block row
          + (x / 64) * block                                            // which block column
          + ((z % bd) * bh + (y % (8 * bh)) / 8) * 512ull               // which GOB within the block
-         + gob_off(x, y);
+         + gob_off_mode(x, y, legacy);
+}
+
+uint64_t nvn_bl_offset(uint32_t x, uint32_t y, uint32_t z, uint32_t row_bytes, uint32_t rows, unsigned th, unsigned td) {
+    return bl_offset_mode(x, y, z, row_bytes, rows, th, td, game_profile_has(GAME_QUIRK_LEGACY_GOB));
 }
 
 static uint32_t mip(uint32_t s, unsigned l) { s >>= l; return s ? s : 1; }
@@ -51,13 +59,15 @@ int nvn_deswizzle_geom(const nvn_texdesc *d, unsigned level, unsigned layer,
 
 // nvn_bl_offset per row instead of per 16 bytes: within a row, GOB column k starts k blocks further, and the four
 // 16-byte segments of a GOB row (x % 64 = 0, 16, 32, 48) sit at 0, 64, 256 and 320 of it.
-void tex_bl_copy(uint8_t *bl, uint8_t *lin, size_t pitch, uint32_t row_bytes, uint32_t rows, uint32_t slices,
-                 unsigned th, unsigned td, int to_linear) {
-    static const uint32_t seg[4] = {0, 64, 256, 320};
+static void tex_bl_copy_mode(uint8_t *bl, uint8_t *lin, size_t pitch, uint32_t row_bytes, uint32_t rows, uint32_t slices,
+                             unsigned th, unsigned td, int to_linear, int legacy) {
+    static const uint32_t seg_ns2[4] = {0, 64, 256, 320};
+    static const uint32_t seg_ns1[4] = {0, 32, 256, 288};
+    const uint32_t *seg = legacy ? seg_ns1 : seg_ns2;
     uint64_t block = 512ull << th << td;
     for (uint32_t z = 0; z < slices; z++)
         for (uint32_t y = 0; y < rows; y++) {
-            uint8_t *row = lin + ((size_t)z * rows + y) * pitch, *g = bl + nvn_bl_offset(0, y, z, row_bytes, rows, th, td);
+            uint8_t *row = lin + ((size_t)z * rows + y) * pitch, *g = bl + bl_offset_mode(0, y, z, row_bytes, rows, th, td, legacy);
             uint32_t x = 0;
             if (to_linear)
                 for (; x + 64 <= row_bytes; x += 64, g += block)
@@ -70,6 +80,11 @@ void tex_bl_copy(uint8_t *bl, uint8_t *lin, size_t pitch, uint32_t row_bytes, ui
                 if (to_linear) memcpy(row + x, g + seg[s], n); else memcpy(g + seg[s], row + x, n);
             }
         }
+}
+
+void tex_bl_copy(uint8_t *bl, uint8_t *lin, size_t pitch, uint32_t row_bytes, uint32_t rows, uint32_t slices,
+                 unsigned th, unsigned td, int to_linear) {
+    tex_bl_copy_mode(bl, lin, pitch, row_bytes, rows, slices, th, td, to_linear, game_profile_has(GAME_QUIRK_LEGACY_GOB));
 }
 
 static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *bl, uint8_t *lin, size_t pitch, int to_linear) {
@@ -89,7 +104,7 @@ static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *b
     uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
     if (nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb)) return -1;
     if (pitch < row_bytes) return -1;
-    tex_bl_copy(bl + base, lin, pitch, row_bytes, rows, slices, th, td, to_linear);
+    tex_bl_copy_mode(bl + base, lin, pitch, row_bytes, rows, slices, th, td, to_linear, use_legacy_gob(d));
     return 0;
 }
 
@@ -112,12 +127,13 @@ int nvn_texels_box(const nvn_texdesc *d, unsigned level, unsigned layer, uint32_
     uint32_t row_bytes, nrows, slices, bpb; uint64_t base; unsigned th, td;
     if (nvn_deswizzle_geom(d, level, layer, &row_bytes, &nrows, &slices, &base, &th, &td, &bpb)) return -1;
     if (x + (uint64_t)wb > row_bytes || y + (uint64_t)h > nrows || z >= slices) return -1;
+    const int legacy = use_legacy_gob(d);
     for (uint32_t r = 0; r < h; r++) {
         uint8_t *q = ln + r * pitch;
         for (uint32_t i = 0; i < wb;) {
             uint32_t xb = x + i, n = 16 - xb % 16;   // contiguous up to the end of its 16-byte segment
             if (n > wb - i) n = wb - i;
-            uint8_t *p = st + base + nvn_bl_offset(xb, y + r, z, row_bytes, nrows, th, td);
+            uint8_t *p = st + base + bl_offset_mode(xb, y + r, z, row_bytes, nrows, th, td, legacy);
             if (to_linear) memcpy(q + i, p, n); else memcpy(p, q + i, n);
             i += n;
         }

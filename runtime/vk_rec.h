@@ -15,12 +15,22 @@
 // MIT, Copyright (c) 2026 Peiikai): the driver's work behind the commands depends on nothing the replay decides next.
 #pragma once
 
-void rec_begin(VkCommandBuffer cb);   // the submitting thread, sub_lock held
+// The submitting thread, sub_lock held: vkBeginCommandBuffer (one submission) on cb and the breadcrumb crumb (0: none,
+// vk_crumbs.c) with number n, made by the recorder when it records the part, else at once.
+void rec_begin(VkCommandBuffer cb, int crumb, uint64_t n);
 void rec_end(void);                   // waits for the recorder; no-op when rec_begin did not start it
-// The end of part cb: the breadcrumb crumb (0: none, vk_crumbs.c), then vkEndCommandBuffer, both made by the recorder
-// when it records cb, and the wait for it (1); otherwise rec_end and the breadcrumb, and the caller ends cb (0).
+// The end of part cb: the breadcrumb crumb (0: none, vk_crumbs.c), then vkEndCommandBuffer, both queued for the
+// recorder when it records cb (1: rec_submit hands the part over); otherwise rec_end and the breadcrumb, and the
+// caller ends cb (0).
 int rec_end_cb(VkCommandBuffer cb, int crumb, uint64_t n);
+// vkQueueSubmit2 of si (at most two command buffers, one signal, no wait) under vk_queue_lock: by the recorder after
+// a part it ended (when fence is VK_NULL_HANDLE), else directly. Queued asynchronously (TOTK_REC_ASYNC=1), returns the
+// first failure of an earlier submission the recorder made (VK_SUCCESS if none).
+VkResult rec_submit(const VkSubmitInfo2 *si, VkFence fence);
 void rec_drain(void);                 // waits until the recorder made every call queued so far
+// vk_queue_lock, before taking the lock (not on the recorder, not when already held): waits until the recorder
+// submitted every submission queued so far so queue order matches call order.
+void rec_queue_wait(void);
 void rec_stats_log(void);             // TOTK_TRACE=perf: packets, bytes, drains and waits since the last call
 
 // Extension commands called through device function pointers.

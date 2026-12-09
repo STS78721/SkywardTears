@@ -1012,12 +1012,18 @@ NVN_API(nvnCommandBufferFenceSync) {
     REC(o, OP_FENCE_SYNC, p_fence_sync)->sync = arg_p(c, 1);
     hw_fix(o, 0);
 }
-// Commands without an effect on this replay (hle_nvn.c g_nops). WaitEvent still relies on in-order replay; shader
-// scratch memory and the tessellation patch size have no host counterpart the replay needs.
-// void nvnCommandBufferWaitEvent(cmd, const NVNevent *event,
-// NVNeventWaitMode mode, uint32_t value), SetShaderScratchMemory(cmd, const NVNmemoryPool *pool, ptrdiff_t offset,
-// size_t size), SetPatchSize(cmd, int size)
-NVN_API(nvnCommandBufferWaitEvent) { (void)c; }
+// WaitEvent stalls the GPU front end until the event reaches the awaited value (e.g. a concurrent CPU thread
+// finishing late-latched camera/scene UBO writes and calling nvnEventSignal, or an earlier GPU submission's
+// SignalEvent). Recorded as OP_WAIT_EVENT and fulfilled in wait_submission before deferred binds, UBO snapshots,
+// and replay start.
+// void nvnCommandBufferWaitEvent(cmd, const NVNevent *event, NVNeventWaitMode mode, uint32_t value)
+NVN_API(nvnCommandBufferWaitEvent) {
+    const ev_t *ev = arg_p(c, 1);
+    if (!ev || ev->magic != MAGIC('E', 'V', 'N', 'T') || !ev->val) return;
+    cmd_t *o = cmd_of(c);
+    *REC(o, OP_WAIT_EVENT, p_wait_event) = (p_wait_event){ev->val, (uint32_t)arg_x(c, 2), (uint32_t)arg_x(c, 3)};
+    hw_fix(o, 0);
+}
 NVN_API(nvnCommandBufferSetShaderScratchMemory) { (void)c; }
 NVN_API(nvnCommandBufferSetPatchSize) {
     REC(cmd_of(c), OP_SET_PATCH_SIZE, p_flag)->value = (int32_t)arg_x(c, 1);
@@ -1069,19 +1075,85 @@ static uint64_t wait_target(const uint8_t *p, int depth) {
     }
 }
 
+static PlatMutex ev_lock = PLAT_MUTEX_INIT;
+static PlatCond ev_cond = PLAT_COND_INIT;
+
+void nvn_event_wake(void) {
+    plat_mutex_lock(&ev_lock);
+    plat_cond_broadcast(&ev_cond);
+    plat_mutex_unlock(&ev_lock);
+}
+
+static int event_ready(const p_wait_event *w) {
+    uint32_t cur = __atomic_load_n(w->val, __ATOMIC_ACQUIRE);
+    if (w->mode == NVN_EVENT_WAIT_MODE_GEQUAL_WRAP)
+        return (int32_t)(cur - w->value) >= 0;
+    return cur == w->value;
+}
+
+static void wait_events_walk(const uint8_t *p, const volatile uint32_t **sig, int *nsig, int cap, int depth) {
+    for (;;) {
+        op_hdr h;
+        memcpy(&h, p, sizeof h);
+        if (h.size < 8 || (h.size & 7) || h.op >= OP_COUNT_)
+            rt_fatal("nvn: corrupt recording at %p while preparing WaitEvent (op %u size %u)", (const void *)p, h.op, h.size);
+        if (h.op == OP_END) return;
+        if (h.op == OP_JUMP) {
+            if (h.size < 16) rt_fatal("nvn: short WaitEvent jump record at %p", (const void *)p);
+            memcpy(&p, p + 8, 8);
+            continue;
+        }
+        if (h.op == OP_CALL) {
+            if (h.size < 16) rt_fatal("nvn: short WaitEvent call record at %p", (const void *)p);
+            uint64_t called;
+            memcpy(&called, p + 8, 8);
+            if (depth >= 16) rt_fatal("nvn: WaitEvent preparation: call depth over 16");
+            wait_events_walk((const uint8_t *)(uintptr_t)called, sig, nsig, cap, depth + 1);
+        } else if (h.op == OP_SIGNAL_EVENT) {
+            const p_signal_event *e = (const p_signal_event *)(const void *)(p + 8);
+            if (e->val && *nsig < cap) sig[(*nsig)++] = e->val;
+        } else if (h.op == OP_WAIT_EVENT) {
+            const p_wait_event *w = (const p_wait_event *)(const void *)(p + 8);
+            int self_sig = 0;
+            for (int i = 0; i < *nsig; i++)
+                if (sig[i] == w->val) { self_sig = 1; break; }
+            if (!self_sig && w->val && !event_ready(w)) {
+                uint64_t deadline = kern_now_ns() + 500000000ull;   // 500 ms safety guard
+                plat_mutex_lock(&ev_lock);
+                while (!event_ready(w)) {
+                    if (kern_now_ns() >= deadline) {
+                        static int warn_cnt;
+                        if (warn_cnt++ < 10)
+                            NVN_LOG("CommandBufferWaitEvent timed out waiting on %p (cur=%u mode=%u want=%u)",
+                                    (const void *)w->val, __atomic_load_n(w->val, __ATOMIC_ACQUIRE), w->mode, w->value);
+                        break;
+                    }
+                    plat_cond_wait_ms(&ev_cond, &ev_lock, 2);
+                }
+                plat_mutex_unlock(&ev_lock);
+            }
+        }
+        p += h.size;
+    }
+}
+
 static void wait_submission(const uint64_t *handles, int n) {
     uint64_t target = 0;
     for (int i = 0; i < n; i++) {
         uint64_t value = wait_target((const uint8_t *)(uintptr_t)handles[i], 0);
         if (value > target) target = value;
     }
-    if (!target) return;
-    const GfxBackend *b = gfx_backend();
-    // No copy/backend lock is held here. QueueSubmitCommands has given its virtual core up. The async front
-    // submit lock does not stop an already-enqueued producer: replay/completion never acquire that lock.
-    // fence_done/fence_wait include completion callbacks, unlike the raw Vulkan timeline.
-    if (b->fence_done() < target && !b->fence_wait(target, UINT64_MAX))
-        rt_fatal("nvn: CommandBufferWaitSync could not reach producer fence %llu", (unsigned long long)target);
+    if (target) {
+        const GfxBackend *b = gfx_backend();
+        // No copy/backend lock is held here. QueueSubmitCommands has given its virtual core up. The async front
+        // submit lock does not stop an already-enqueued producer: replay/completion never acquire that lock.
+        // fence_done/fence_wait include completion callbacks, unlike the raw Vulkan timeline.
+        if (b->fence_done() < target && !b->fence_wait(target, UINT64_MAX))
+            rt_fatal("nvn: CommandBufferWaitSync could not reach producer fence %llu", (unsigned long long)target);
+    }
+    const volatile uint32_t *sig[64];
+    int nsig = 0;
+    for (int i = 0; i < n; i++) wait_events_walk((const uint8_t *)(uintptr_t)handles[i], sig, &nsig, 64, 0);
 }
 
 static void fence_syncs_walk(const uint8_t *p, uint64_t fence, int depth) {
@@ -1104,6 +1176,7 @@ static void fence_syncs_walk(const uint8_t *p, uint64_t fence, int depth) {
             sync_t *s = ((const p_fence_sync *)(const void *)(p + 8))->sync;
             if (s && s->magic == MAGIC('S', 'Y', 'N', 'C')) {
                 s->fence = fence;
+                s->wait_until_ns = 0;
                 __atomic_store_n(&s->fenced, 1u, __ATOMIC_RELEASE);
             }
         }
@@ -1227,7 +1300,7 @@ const char *nvn_op_name(uint32_t op) {
         "DRAW_IDX", "DISPATCH", "BARRIER", "SET_TEX_POOL", "SET_SAMP_POOL", "COPY_B2T", "COPY_STRIDE", "BLEND_COLOR",
         "COPY_T2B", "BIND_IMG", "COPY_T2T", "RESET_COUNTER", "CLEAR_TEX", "DEPTH_CLAMP", "RENDER_ENABLE",
         "RASTER_DISCARD", "RENDER_COND", "PRIM_RESTART", "DRAW_IDX_IND", "DISPATCH_IND", "CLEAR_BUF", "PUSH_CONST", "WAIT_SYNC",
-        "DRAW_IDX_IND_COUNT", "SET_PATCH_SIZE", "FENCE_SYNC",
+        "DRAW_IDX_IND_COUNT", "SET_PATCH_SIZE", "FENCE_SYNC", "WAIT_EVENT",
     };
     _Static_assert(sizeof names / sizeof *names == OP_COUNT_, "one name per op");
     return op < OP_COUNT_ ? names[op] : "?";

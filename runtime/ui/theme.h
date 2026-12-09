@@ -5,7 +5,7 @@
 #include "imgui.h"
 
 namespace mkw_theme {
-enum { THEME_TENNIS = 0, THEME_LIGHT = 1, THEME_DARK = 2, THEME_STORYBOOK = 3 };
+enum { THEME_TENNIS = 0, THEME_LIGHT = 1, THEME_DARK = 2, THEME_STORYBOOK = 3, THEME_TOTK = 4 };
 
 inline ImU32 kBackdrop, kPanel, kHeader, kSidebar, kDivider;
 inline ImU32 kText, kTextSoft, kTextDim, kTextOff;
@@ -14,7 +14,28 @@ inline ImU32 kRowSel, kRowHover, kWarn, kHelp;
 inline ImU32 kButtonHover, kButtonActive, kScroll;
 
 inline void apply(int theme) {
-    if (theme == THEME_STORYBOOK) {
+    if (theme == THEME_TOTK) {
+        // SkywardTears (Switch 2 Edition Celestial): deep twilight sapphire-obsidian, luminous astral azure & sacred gold
+        kBackdrop = IM_COL32(4, 8, 18, 188);
+        kPanel = IM_COL32(13, 22, 40, 255);
+        kHeader = IM_COL32(18, 31, 56, 255);
+        kSidebar = IM_COL32(9, 16, 30, 255);
+        kDivider = IM_COL32(44, 72, 114, 255);
+        kText = IM_COL32(243, 246, 252, 255);
+        kTextSoft = IM_COL32(184, 204, 232, 255);
+        kTextDim = IM_COL32(130, 154, 188, 255);
+        kTextOff = IM_COL32(78, 98, 128, 255);
+        kAccent = IM_COL32(56, 217, 255, 255);
+        kAccentSoft = IM_COL32(56, 217, 255, 68);
+        kAccentText = IM_COL32(244, 204, 96, 255);
+        kRowSel = IM_COL32(22, 39, 68, 255);
+        kRowHover = IM_COL32(19, 33, 58, 215);
+        kWarn = IM_COL32(252, 178, 86, 255);
+        kHelp = IM_COL32(16, 28, 50, 255);
+        kButtonHover = IM_COL32(28, 52, 88, 255);
+        kButtonActive = IM_COL32(38, 72, 118, 255);
+        kScroll = IM_COL32(62, 104, 158, 255);
+    } else if (theme == THEME_STORYBOOK) {
         // Storybook Meadow: sunlit deep forest emerald, warm cream parchment text, vibrant leaf-green & golden star accents
         kBackdrop = IM_COL32(8, 20, 12, 176);
         kPanel = IM_COL32(22, 46, 30, 255);

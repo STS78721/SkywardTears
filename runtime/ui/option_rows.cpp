@@ -39,14 +39,15 @@ static float g_right;                    // opt_reserve_right: kept free right o
 static float g_page_x, g_page_w;         // the page's left edge and width (opt_begin), for the help box under it
 static bool g_disable_next;              // opt_disable_next: the next row is greyed out with g_disable_note
 static UiTextId g_disable_note;
+static const char *g_disable_text;
 
 // The description pane: this frame's hovered and selected rows, the page's first row, and the last one shown.
 struct Desc { char text[UI_DESC_BYTES]; };
 static Desc g_hover, g_focus, g_first, g_shown;
 
 // disabled: the note of a row opt_disable_next greyed out, else NULL.
-static void desc_set(Desc &d, UiTextId desc, const char *key, const CfgMeta *m, const char *disabled) {
-    int n = snprintf(d.text, sizeof d.text, "%s", menu_text(desc));
+static void desc_set_text(Desc &d, const char *desc, const char *key, const CfgMeta *m, const char *disabled) {
+    int n = snprintf(d.text, sizeof d.text, "%s", desc ? desc : "");
     if (n < 0 || n >= (int)sizeof d.text) return;
     if (disabled)
         snprintf(d.text + n, sizeof d.text - n, "\n\n%s", disabled);
@@ -55,6 +56,9 @@ static void desc_set(Desc &d, UiTextId desc, const char *key, const CfgMeta *m, 
     else if (m && !m->live)
         snprintf(d.text + n, sizeof d.text - n, "\n\n%s", menu_text(UI_MENU_AFTER_RESTART));
 }
+static void desc_set(Desc &d, UiTextId desc, const char *key, const CfgMeta *m, const char *disabled) {
+    desc_set_text(d, menu_text(desc), key, m, disabled);
+}
 
 void opt_focus_first(void) { g_focus_req = true; }
 
@@ -62,17 +66,30 @@ void opt_focus_key(const char *key) { snprintf(g_focus_key, sizeof g_focus_key, 
 
 void opt_reserve_bottom(float h) { g_bottom = h; }
 
+float opt_bottom(void) { return g_bottom; }
+
 void opt_reserve_right(float w) { g_right = w; }
 
 void opt_disable_next(UiTextId note) {
     g_disable_next = true;
     g_disable_note = note;
+    g_disable_text = nullptr;
+}
+
+void opt_disable_next_text(const char *note) {
+    g_disable_next = true;
+    g_disable_text = note;
 }
 
 // The help box under the rows: room for about four lines of the description.
 static float help_height(void) { return ImGui::GetFontSize() * 6.4f; }
 
 void opt_begin(const char *id, float scale) {
+    static const char *g_last_page;
+    if (g_last_page != id) {
+        g_shown.text[0] = 0;
+        g_last_page = id;
+    }
     g_scale = scale;
     g_take_first = g_focus_req;
     g_focus_req = false;
@@ -123,12 +140,11 @@ struct RowView {
     const char *note;    // under the value instead of the "default" mark; NULL for none
 };
 
-// One row: draws it, handles A / click and left / right while selected. Returns 2 (A / click), -1 / +1 (left / right) or
-// 0; always 0 for a row the environment fixes (greyed out, still selectable so its description shows).
-static int row(const char *key, UiTextId label, UiTextId desc, const RowView &v) {
+static int row_text(const char *key, const char *label, const char *desc, const RowView &v, bool movable) {
     const CfgMeta *m = cfg_meta(key);
-    const char *disabled = g_disable_next ? menu_text(g_disable_note) : NULL;
+    const char *disabled = g_disable_next ? (g_disable_text ? g_disable_text : menu_text(g_disable_note)) : NULL;
     g_disable_next = false;
+    g_disable_text = nullptr;
     bool off = disabled || cfg_from_env(key) != 0;
     ImGui::PushID(key);
     ImVec2 p = ImGui::GetCursorScreenPos();
@@ -151,20 +167,23 @@ static int row(const char *key, UiTextId label, UiTextId desc, const RowView &v)
     int step = clicked && !off ? 2 : 0;
     g_held = false;
     if (foc && !off) {
-        // the left stick arrives as the D-pad (menu.cpp pad_events)
         if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft) || ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) step = -1;
         if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight) || ImGui::IsKeyPressed(ImGuiKey_RightArrow)) step = 1;
+        if (movable) {
+            bool ctrl = ImGui::GetIO().KeyCtrl;
+            if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceUp) || (ctrl && ImGui::IsKeyPressed(ImGuiKey_UpArrow))) step = 3;
+            if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceLeft) || (ctrl && ImGui::IsKeyPressed(ImGuiKey_DownArrow))) step = 4;
+        }
         static const ImGuiKey steps[] = {ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadDpadRight, ImGuiKey_LeftArrow,
                                          ImGuiKey_RightArrow};
         for (ImGuiKey k : steps) {
             if (ImGui::GetKeyData(k)->DownDuration > 1.0f) g_held = true;
-            // left and right belong to the row (navigation would otherwise move sideways into the description pane)
             ImGui::SetKeyOwner(k, ImGui::GetItemID());
         }
     }
-    if (foc) desc_set(g_focus, desc, key, m, disabled);
-    if (hov) desc_set(g_hover, desc, key, m, disabled);
-    if (!g_first.text[0]) desc_set(g_first, desc, key, m, disabled);
+    if (foc) desc_set_text(g_focus, desc, key, m, disabled);
+    if (hov) desc_set_text(g_hover, desc, key, m, disabled);
+    if (!g_first.text[0]) desc_set_text(g_first, desc, key, m, disabled);
 
     ImDrawList *dl = ImGui::GetWindowDrawList();
     ImFont *font = ImGui::GetFont();
@@ -180,6 +199,22 @@ static int row(const char *key, UiTextId label, UiTextId desc, const RowView &v)
     float ty = p.y + fs * 0.25f, ny = p.y + fs * 1.3f;   // the label line and the note line under it
     float right = p.x + w - pad;                         // the value's right edge
     float value_left = right;
+    if (movable && !off) {
+        float aw = fs * 0.45f, gap = fs * 0.4f, cy = p.y + h * 0.5f;
+        float dx = right - aw, ux = dx - gap - aw;
+        ImU32 ac = hov || foc ? kGold : kTextDim;
+        dl->AddTriangleFilled(ImVec2(ux + aw * 0.5f, cy - aw * 0.55f), ImVec2(ux, cy + aw * 0.35f),
+                              ImVec2(ux + aw, cy + aw * 0.35f), ac);
+        dl->AddTriangleFilled(ImVec2(dx + aw * 0.5f, cy + aw * 0.55f), ImVec2(dx, cy - aw * 0.35f),
+                              ImVec2(dx + aw, cy - aw * 0.35f), ac);
+        if (clicked) {
+            float mx = ImGui::GetIO().MousePos.x;
+            if (mx >= ux - gap * 0.5f && mx <= ux + aw + gap * 0.5f) step = 3;
+            else if (mx >= dx - gap * 0.5f && mx <= dx + aw + gap * 0.5f) step = 4;
+        }
+        right = ux - gap * 1.6f;
+        value_left = right;
+    }
     if (v.arrows && v.value[0]) {   // < value >, drawn (the font has no arrow glyphs); a click on one steps
         float aw = fs * 0.42f, gap = fs * 0.55f, cy = ty + fs * 0.52f;
         float rx = right - aw, lx = rx - gap - ImGui::CalcTextSize(v.value).x - gap - aw;
@@ -201,13 +236,14 @@ static int row(const char *key, UiTextId label, UiTextId desc, const RowView &v)
     }
     if (v.note || v.is_default) {   // under the value, right-aligned with it
         const char *t = v.note ? v.note : menu_text(UI_MENU_DEFAULT_MARK);
-        float tw = font->CalcTextSizeA(small, FLT_MAX, 0, t).x;
-        dl->AddText(font, small, ImVec2(right - tw, ny), v.note ? kWarn : kDim, t);
+        if (t && t[0]) {
+            float tw = font->CalcTextSizeA(small, FLT_MAX, 0, t).x;
+            dl->AddText(font, small, ImVec2(right - tw, ny), v.note ? kWarn : kDim, t);
+        }
     }
     // the label and its note, clipped before the value
     ImVec4 clip(p.x, p.y, value_left - fs * 0.6f, p.y + h);
-    dl->AddText(font, fs, ImVec2(p.x + pad, ty), off ? kGrey : kText, menu_text(label), NULL, 0,
-                &clip);
+    dl->AddText(font, fs, ImVec2(p.x + pad, ty), off ? kGrey : kText, label, NULL, 0, &clip);
     const char *note = disabled        ? disabled
                      : off             ? menu_text(UI_MENU_SET_BY_ENV)
                      : m && !m->live ? menu_text(UI_MENU_AFTER_RESTART)
@@ -215,6 +251,21 @@ static int row(const char *key, UiTextId label, UiTextId desc, const RowView &v)
     if (note) dl->AddText(font, small, ImVec2(p.x + pad, ny), off ? kWarn : kDim, note);
     ImGui::PopID();
     return off ? 0 : step;
+}
+
+static int row(const char *key, UiTextId label, UiTextId desc, const RowView &v) {
+    return row_text(key, menu_text(label), menu_text(desc), v, false);
+}
+
+int opt_text_row(const char *id, const char *label, const char *value, const char *note, const char *desc,
+                 bool movable) {
+    RowView v = {value ? value : "", false, false, note};
+    return row_text(id, label, desc, v, movable);
+}
+
+bool opt_toggle_text(const char *id, const char *label, const char *desc, bool on, const char *value) {
+    RowView v = {value ? value : menu_text(on ? UI_MENU_ON : UI_MENU_OFF), !on, false, on ? NULL : ""};
+    return row_text(id, label, desc, v, false) != 0;
 }
 
 // ---- writing a setting: at once in memory (live settings follow), to totk.ini a moment later (opt_save_tick)
@@ -260,25 +311,23 @@ bool opt_button(const char *id, UiTextId label, UiTextId desc, const char *value
     return row(id, label, desc, v) == 2;   // A or a click; left and right do nothing
 }
 
-void opt_group(UiTextId title) {
-    ImGui::Dummy(ImVec2(0, 10 * g_scale));
-    ImGui::TextColored(v4(kTextSoft), "%s", menu_text(title));
-    ImGui::Dummy(ImVec2(0, 2 * g_scale));
-}
-
 void opt_group_text(const char *title) {
     ImGui::Dummy(ImVec2(0, 10 * g_scale));
-    ImGui::TextColored(v4(kTextSoft), "%s", title);
+    ImGui::TextColored(v4(kAccentText), "%s", title);
     ImGui::Dummy(ImVec2(0, 2 * g_scale));
 }
 
-void opt_text(UiTextId text, bool warn) {
+void opt_group(UiTextId title) { opt_group_text(menu_text(title)); }
+
+void opt_text_str(const char *text, bool warn) {
     ImGui::PushTextWrapPos(0);
-    if (warn) ImGui::TextColored(v4(kWarn), "%s", menu_text(text));
-    else ImGui::TextColored(v4(kTextSoft), "%s", menu_text(text));
+    if (warn) ImGui::TextColored(v4(kWarn), "%s", text);
+    else ImGui::TextColored(v4(kTextSoft), "%s", text);
     ImGui::Dummy(ImVec2(0, 6 * g_scale));
     ImGui::PopTextWrapPos();
 }
+
+void opt_text(UiTextId text, bool warn) { opt_text_str(menu_text(text), warn); }
 
 bool opt_choice_list(const char *key, UiTextId label, const char *const *values, const char *const *names, int n,
                      UiTextId desc, int cur, const char *note) {

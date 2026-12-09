@@ -82,6 +82,12 @@ uint64_t plat_now_ns(void);               // monotonic, high resolution, arbitra
 uint64_t plat_counter(void);              // the OS's raw monotonic counter (QPC on Windows), plat_counter_hz per second
 uint64_t plat_counter_hz(void);
 void plat_timer_1ms(void);                // asks the OS for timed waits accurate to 1 ms or better (call before threads)
+int plat_power_full(void);                // opts the process out of OS power throttling: 1 done, 0 refused, -1 no such thing
+// Hybrid CPUs: finds the performance-core logical processors the process may use, once, before any thread asks; returns
+// their count (0: none to prefer, why says which case). plat_thread_perf_core: the calling thread prefers them; 1 done,
+// 0 refused, -1 nothing selected.
+int plat_perf_core_setup(char *why, size_t n);
+int plat_thread_perf_core(void);
 // t * num / den for a fixed num / den without a 128-bit division per call (__udivti3 took 5% of the game's running
 // samples through plat_now_ns and rt_ticks): t * q + (t * f >> 64) with q = num / den and f = (num % den) * 2^64 / den.
 // Monotonic in t and at most one below the exact quotient while t * (num % den) / den fits 64 bits.
@@ -360,7 +366,21 @@ int plat_open_folder(const char *path);                   // shows the folder in
 // ---- dynamic libraries: a library some machines lack (a GPU vendor's), loaded at run time. A bare name is searched
 // in the system directories only. NULL when missing.
 void *plat_lib_open(const char *name);
+void *plat_lib_open_wide(const wchar_t *wpath);
 void *plat_lib_sym(void *lib, const char *name);
+void plat_lib_error(char *out, size_t cap);
+
+// ---- NVIDIA NGX (vk_dlaa.c). The path of the driver's NGX core library into out (_nvngx.dll on Windows,
+// libnvidia-ngx.so.1 on Linux). 0 when the driver records none.
+int plat_ngx_core_path(char *out, size_t cap);
+// The running executable's folder with a trailing separator as wchar_t (UTF-16 on Windows, UTF-32 on Linux).
+int plat_exe_dir_wide(wchar_t *out, size_t cap);
+// File / loaded-module PE version string (e.g. "310.2.1") into out; 1 on success, 0 when unavailable.
+int plat_file_version_wide(const wchar_t *wpath, char *out, size_t cap);
+int plat_file_version(const char *path, char *out, size_t cap);
+int plat_module_version(const char *mod_name, char *out, size_t cap);
+int plat_find_loaded_module_version(const char *path_substr, char *out, size_t cap);
+int plat_ngx_dlss_ota_version(char *out, size_t cap);
 
 // ---- machine load for the performance overlay (perfmon.c's sampling thread; each call can take milliseconds). A number
 // the system does not give is -1.
@@ -393,3 +413,8 @@ PlatChild *plat_child_start(const char *exe, const char *arg, uint32_t *err);
 void plat_child_stop(PlatChild *c);                       // kills the child and frees c
 int plat_child_write(PlatChild *c, const void *data, size_t n);   // 1 when all n bytes were written
 long plat_child_read(PlatChild *c, void *buf, size_t cap);        // bytes read (at least 1); 0 or negative: pipe broke
+
+// ---- restart and detached process launch (mods/cheats rebuild and restart confirmation)
+int plat_restart(void);
+int plat_spawn(const char *const *argv, const char *cwd);
+int plat_restart_wait(uint32_t timeout_ms);

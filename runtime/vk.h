@@ -87,6 +87,7 @@ int vk_gpu_is_rx9000(void);
 int vk_gpu_is_intel(void);
 int vk_gpu_is_intel_arc(void);
 int vk_has_amd_antilag(void);
+void vk_gpu_driver_str(char *out, size_t cap);
 
 VkCtx *vk_ctx(void);                        // NULL until vk_init() succeeded
 int vk_init(void);                          // idempotent; 1 on success, 0 on failure (reason logged with rt_log)
@@ -141,7 +142,17 @@ void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int
 // (the setting says bilinear, no upscale is needed, or FSR is not available): the caller blits.
 int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, int sw, int sh, const int crop[4],
                   VkImage dst, const int out[4]);
+int vk_fsr_scene(VkCommandBuffer cb, VkImageView src_view, VkImage src_img, uint32_t sw, uint32_t sh, VkImage dst_img,
+                 uint32_t dst_level, uint32_t dst_layer, uint32_t dw, uint32_t dh);
 void vk_fsr_release(void);   // before the device goes away
+int vk_fg_active_multiplier(void);
+int vk_fg_history_ready(void);
+int vk_present_fg_frame(float alpha);
+void vk_reflex_submit_frame(uint64_t id);   // this thread's submissions belong to frame id (0: the game's current one)
+uint64_t vk_reflex_submit_id(void);
+void vk_reflex_present_frame(uint64_t id);  // the present thread, before the blit of frame id
+int vk_has_reflex(void);
+int vk_reflex_active(void);
 // Colour adjustment on the present (vk_color.c): with TOTK_COLOR_* away from their defaults, records a pass that writes
 // src's crop rectangle {x, y, w, h}, adjusted, into an RGBA16F image of that size in GENERAL and returns it (the caller
 // scales that one instead, crop {0, 0, w, h}); VK_NULL_HANDLE = nothing recorded. src is in GENERAL, fmt its format.
@@ -249,6 +260,9 @@ void vk_mem_pick(VkMemSpan *sp);
 #define VK_MEM_USE(sp) do { if (vk_mirror_on && (sp).pool) vk_mem_use(&(sp)); } while (0)
 #define VK_MEM_PICK(sp) do { if (vk_mirror_on && (sp).pool) vk_mem_pick(&(sp)); } while (0)
 void vk_mem_gpu_wrote(const VkMemSpan *sp, uint64_t size);
+// Shader write into a storage buffer: merged back word by word against a pre-work snapshot (TOTK_WB_MERGE) so words
+// the GPU left unchanged do not overwrite concurrent CPU writes in the same buffer.
+void vk_mem_gpu_wrote_shader(const VkMemSpan *sp, uint64_t size);
 void vk_mem_guarded_write(VkCommandBuffer cb, const VkMemSpan *sp);
 // Uniform blocks as of the submit call (vk_usnap.c): vk_exec_record copies the uniform ranges a submission binds before
 // it records (or vk_usnap_take captures them on the submitting thread when TOTK_REPLAY_ASYNC=1), ubo bindings take the
@@ -268,6 +282,7 @@ void vk_mem_mirror_begin(void);
 int vk_mem_mirror_end(VkCommandBuffer cb, uint64_t fence);
 int vk_mem_mirror_pending(void);
 void vk_mem_mirror_prologue(VkCommandBuffer cb);
+uint64_t vk_mem_wb_fence(uint64_t addr, uint64_t size);
 // Shadow storage (vk_memory.c): vk_sync.c calls vk_mem_shadow_sync right before each submit; the replay notes every GPU
 // write into CPU-visible memory at record time (vk_mem_gpu_pending) and reports it at the fence with vk_gpu_written,
 // which copies the bytes back into guest memory before telling the texture cache (vk_guest_written).
@@ -395,6 +410,7 @@ typedef struct {
     uint8_t fb_learned;            // a draw sampled it while it was a written attachment of the open pass: its passes
                                    // attach it in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT (vk_exec.c vk_exec_pass_begin)
     uint8_t dsmode;                // NVNtextureDepthStencilMode recorded from builder defaults/SetDepthStencilMode
+    uint8_t scale;                 // 1, or TOTK_SHADOW_SCALE (2..4) for enlarged shadow maps
     uint64_t depth_cleared_frame;  // presented frame + 1 this private depth image was last cleared
     uint64_t depth_cleared_mask;   // bitmask of layers cleared during depth_cleared_frame
 } VkTexImage;
@@ -423,6 +439,7 @@ uint32_t vk_texture_slots_gen(void);
 // guards (a lookup may create an entry). 0 when the slot was never registered: nothing is kept under 0.
 uint64_t vk_texture_slot_token(const dpool_ref *pool, int id);
 uint32_t vk_sampler_gen(void);                      // changes whenever a sampler slot is registered
+void vk_sampler_dlss_bias(float b);                 // negative mip LOD bias for tiled material samplers while DLSS runs
 void vk_texture_gpu_written(const tex_t *t);        // rendered or copied into by the GPU: no re-upload from storage
 void vk_texture_gpu_written_level(const tex_t *t, uint32_t level);   // single mip level copied/cleared by the GPU
 void vk_texture_storage_bound_locked(const VkTexImage *img, int written);   // bound as a storage image in the recording submission
@@ -603,7 +620,8 @@ VkPipeline vk_pipeline_compute(const GfxShader *cs, const VkPipeInfo **info);
 // sets the rest: vkCmdSetViewportWithCount, vkCmdSetScissorWithCount, depth bias, blend constants, stencil compare and
 // write masks and references; vertex buffers with vkCmdBindVertexBuffers2 (strides NULL when
 // vk_pipeline_vertex_input_dynamic(), else from VkPipeState.vstream).
-void vk_pipeline_set_dynamic(VkCommandBuffer cb, const VkPipeState *s);
+#define VK_PIPE_ALL_BINDINGS 0x1ffffu          // every vertex binding, streams 0-15 and the zero binding
+uint32_t vk_pipeline_set_dynamic(VkCommandBuffer cb, const VkPipeState *s);
 int vk_pipeline_vertex_input_dynamic(void);    // 1: vertex input is VK_EXT_vertex_input_dynamic_state
 VkPipelineCache vk_pipeline_cache(void);        // shared cache for auxiliary Vulkan pipeline creation
 // Translator answers from the bound state: attr_type from the vertex attribute formats (vs), frag_out_type from the
