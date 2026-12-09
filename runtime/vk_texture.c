@@ -68,6 +68,8 @@ typedef struct Tex {
     uint8_t *snap;                // a texture that fills no page: its storage bytes when the GPU write was recorded
     uint32_t wt_n;                // WriteTexels into the storage since the last upload
     struct Tex *rel_prev, *rel_next;   // while released: the list of released entries, oldest first
+    uint64_t rel_ms;                   // while released: when (ms)
+    uint64_t rel_bytes;                // while released: own VRAM bytes counted in rel_bytes_total
 } Tex;
 
 // A slot keeps what vk_texture_by_id resolved for it, so a draw binding skips the key lookup and the address chain: the
@@ -98,6 +100,7 @@ static nvn_hmap by_addr = {.klen = 8};
 static nvn_hmap descriptors = {.klen = sizeof(VkDescKey)};
 static nvn_hmap samplers = {.klen = sizeof(samp_par)};
 static int nreleased;
+static uint64_t rel_bytes_total;   // own VRAM bytes of released entries
 static Tex *rel_head, *rel_tail;   // released entries in release order (sweep_released drops from the head)
 static uint64_t n_uploads, n_reuploads;
 // Re-uploads since the last perf line (tex_lock): all, and those of textures a WriteTexels wrote since their last upload.
@@ -522,14 +525,13 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
                             (unsigned long long)(v_used >> 20), (unsigned long long)(v_budget >> 20), w, h);
             }
         }
-        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-        VkResult r = vmaCreateImage(c->vma, &ci, &ai, &img, &e->alloc, NULL);
+        VkResult r = vk_texture_image(&ci, &img, &e->alloc);
         if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY) {
             int n_evict = evict_vram_oom(0);
-            r = vmaCreateImage(c->vma, &ci, &ai, &img, &e->alloc, NULL);
+            r = vk_texture_image(&ci, &img, &e->alloc);
             if (r != VK_SUCCESS) {
                 n_evict += evict_vram_oom(1);
-                r = vmaCreateImage(c->vma, &ci, &ai, &img, &e->alloc, NULL);
+                r = vk_texture_image(&ci, &img, &e->alloc);
             }
             if (r == VK_SUCCESS)
                 log_limited(&n_oom_evict, "vk: VRAM OOM for %ux%ux%u fmt %#x; evicted %d released textures and recovered",
@@ -539,7 +541,7 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
             f.vk = f.astc_srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
             f.astc_bc = 1;
             ci.format = f.vk;
-            r = vmaCreateImage(c->vma, &ci, &ai, &img, &e->alloc, NULL);
+            r = vk_texture_image(&ci, &img, &e->alloc);
             if (r == VK_SUCCESS) {
                 e->f = f;
                 rt_log("vk: mega-texture %ux%ux%u layers %u fell back to BC3 (%s)", w, h, depth, layers, f.astc_srgb ? "SRGB" : "UNORM");
@@ -625,7 +627,17 @@ static void own_remove(Tex *e) {
     plat_mutex_unlock(&owned_lock);
 }
 
+static uint64_t own_bytes(const Tex *e) {
+    if (!e->alloc || e->image_host) return 0;
+    VmaAllocationInfo ai;
+    vmaGetAllocationInfo(vk_ctx()->vma, e->alloc, &ai);
+    return ai.size;
+}
+
 static void rel_append(Tex *e) {
+    e->rel_ms = plat_now_ns() / 1000000ull;
+    e->rel_bytes = own_bytes(e);
+    rel_bytes_total += e->rel_bytes;
     e->rel_next = NULL;
     e->rel_prev = rel_tail;
     if (rel_tail) rel_tail->rel_next = e;
@@ -634,6 +646,8 @@ static void rel_append(Tex *e) {
 }
 
 static void rel_unlink(Tex *e) {
+    rel_bytes_total -= e->rel_bytes;
+    e->rel_bytes = 0;
     if (e->rel_prev) e->rel_prev->rel_next = e->rel_next;
     else rel_head = e->rel_next;
     if (e->rel_next) e->rel_next->rel_prev = e->rel_prev;
@@ -709,7 +723,9 @@ static void sweep_released(void) {
 // lives only in its image; dropping it brought the texture back empty (black flashes in a Depths boss fight, ~170
 // "left uninitialised" aliases a minute).
 #define PRESSURE_STEP 32
+#define CLEAN_AGE_MS 5000u
 static int vram_pressure = -1;
+static uint64_t released_cap;
 static uint64_t n_pressure_drops;
 
 static void sweep_pressure(void) {   // tex_lock held
@@ -717,16 +733,33 @@ static void sweep_pressure(void) {   // tex_lock held
         const char *s = cfg_get("TOTK_TEX_VRAM_PRESSURE");
         vram_pressure = s && *s ? atoi(s) : 90;
         if (vram_pressure < 0 || vram_pressure > 100) vram_pressure = 90;
-        rt_log("vk: released textures under VRAM pressure: %s%d%%", vram_pressure ? "dropped above " : "off", vram_pressure);
+        const char *m = cfg_get("TOTK_TEX_RELEASED_MIB");
+        released_cap = (m && *m ? strtoull(m, NULL, 10) : 256) << 20;
+        rt_log("vk: released textures under VRAM pressure: %s%d%%; above %llu MiB of them: %s (TOTK_TEX_RELEASED_MIB)",
+               vram_pressure ? "dropped above " : "off", vram_pressure, (unsigned long long)(released_cap >> 20),
+               released_cap ? "dropped" : "no cap");
     }
-    if (!vram_pressure || !rel_head || submit_epoch & 7) return;   // the budget query every 8 submits
+    if (!rel_head || submit_epoch & 7) return;   // budget/cap check every 8 submits
+    uint64_t need = released_cap && rel_bytes_total > released_cap ? rel_bytes_total - released_cap : 0;
+    int under_pressure = 0;
     uint64_t used, budget;
     int exact;
-    if (!vk_mem_vram(&used, &budget, &exact) || used <= budget / 100 * (uint64_t)vram_pressure) return;
+    if (vram_pressure && vk_mem_vram(&used, &budget, &exact)) {
+        uint64_t line = budget / 100 * (uint64_t)vram_pressure;
+        if (used > line) {
+            under_pressure = 1;
+            if (used - line > need) need = used - line;
+        }
+    }
+    if (!need) return;
+    uint64_t now_ms = plat_now_ns() / 1000000ull;
+    uint64_t freed = 0;
     int dropped = 0;
-    for (Tex *e = rel_head, *next; e && dropped < PRESSURE_STEP; e = next) {
+    for (Tex *e = rel_head, *next; e && freed < need && dropped < PRESSURE_STEP; e = next) {
         next = e->rel_next;
+        if (!under_pressure && now_ms - e->rel_ms < CLEAN_AGE_MS) break;   // oldest first: rest are even younger
         if (!e->pub.mirrored || e->pub.gpu_owned || e->gpu_dirty) continue;
+        freed += e->rel_bytes;
         destroy_tex(e);
         dropped++, n_pressure_drops++;
     }
@@ -1768,8 +1801,8 @@ void vk_texture_new_submit(void) {
                (unsigned long long)f * 60, (unsigned long long)ck, (unsigned long long)n_checks, (unsigned long long)calls,
                (unsigned long long)untr);
         n_checks = 0;
-        rt_log("perf: frame %llu: released textures kept %d, dropped under VRAM pressure %llu", (unsigned long long)f * 60,
-               nreleased, (unsigned long long)n_pressure_drops);
+        rt_log("perf: frame %llu: released textures kept %d (%.0f MiB), dropped under VRAM pressure or cap %llu",
+               (unsigned long long)f * 60, nreleased, rel_bytes_total / 1048576.0, (unsigned long long)n_pressure_drops);
         n_pressure_drops = 0;
         if (n_merged_levels)
             rt_log("perf: frame %llu: levels of GPU-owned textures uploaded after CPU writes: %llu",
@@ -2619,7 +2652,7 @@ void vk_texture_shutdown(void) {
     for (uint32_t i = 0; i < descriptors.cap; i++) free(descriptors.vals[i]);
     free(descriptors.keys), free(descriptors.vals);
     descriptors = (nvn_hmap){.klen = sizeof(VkDescKey)};
-    nreleased = 0;
+    nreleased = 0, rel_bytes_total = 0;
     rel_head = rel_tail = NULL;
     unlock();
 }

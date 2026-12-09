@@ -14,6 +14,7 @@
 #include "vk.h"
 #include "vk_dlaa.h"
 #include "vk_exec.h"
+#include "vk_fg.h"
 #include "vk_rec.h"
 #include "dlaa_mv_spv.h"
 #include "dlaa_mask_spv.h"
@@ -342,7 +343,7 @@ static struct {
     } sizes[5], *last;
     VkImage last_color;
     NgxParam *params;
-    int failed, reset;
+    int failed, reset, was_3d;
     uint64_t evals, nr_evals, frames_missed;
     int last_is_nr;
     VkImage jdepth;
@@ -1128,6 +1129,7 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
         D.up = 0;
         return dl_fail("DLSS evaluation", r);
     }
+    if (D.reset) vk_fg_reset_history();
     D.reset = 0;
     D.last = e, e->used = D.evals + 1;
     full_barrier(cb);
@@ -1268,7 +1270,14 @@ void vk_dlaa_frame(void) {
         return;
     }
     if (!dl_active()) return;
-    if (!D.done) D.frames_missed++;
+    if (D.done != D.was_3d) {
+        vk_fg_reset_history();
+        D.was_3d = D.done;
+    }
+    if (!D.done) {
+        D.frames_missed++;
+        if (D.evals) D.reset = 1;
+    }
     if (D.jit_used && !D.done) D.hold = 60, D.holds++;
     else if (D.hold) D.hold--;
     if (!D.done) D.jit_ok = 0;

@@ -106,7 +106,7 @@ static void free_images(VkCtx *c) {
     FG.out_view = VK_NULL_HANDLE;
     FG.out = VK_NULL_HANDLE;
     FG.w = FG.h = 0;
-    FG.hist_count = 0;
+    __atomic_store_n(&FG.hist_count, 0, __ATOMIC_RELEASE);
 }
 
 static int make_rgba8(VkCtx *c, uint32_t w, uint32_t h, VkImageUsageFlags usage,
@@ -142,7 +142,7 @@ static int ensure_images(VkCtx *c, uint32_t w, uint32_t h) {
     FG.w = w;
     FG.h = h;
     FG.cur_idx = 0;
-    FG.hist_count = 0;
+    __atomic_store_n(&FG.hist_count, 0, __ATOMIC_RELEASE);
     return 1;
 }
 
@@ -165,12 +165,37 @@ int vk_fg_capture_record(VkCommandBuffer cb, VkImage src_swap_img, VkImageLayout
     vkCmdBlitImage(cb, src_swap_img, src_layout, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r, VK_FILTER_NEAREST);
     img_barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 XF, VK_ACCESS_2_TRANSFER_WRITE_BIT, CS, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    if (FG.hist_count < 2) FG.hist_count++;
-    return FG.hist_count >= 2;
+    int hc = __atomic_load_n(&FG.hist_count, __ATOMIC_ACQUIRE);
+    if (hc < 2) hc++;
+    __atomic_store_n(&FG.hist_count, hc, __ATOMIC_RELEASE);
+    return hc >= 2;
+}
+
+int vk_fg_can_interp(uint32_t w, uint32_t h) {
+    if (!FG.ok || __atomic_load_n(&FG.hist_count, __ATOMIC_ACQUIRE) < 2) return 0;
+    if (w && h && (FG.w != w || FG.h != h)) return 0;
+    return 1;
+}
+
+int vk_fg_blit_cur_record(VkCommandBuffer cb, VkImage dst_swap_img, uint32_t w, uint32_t h) {
+    if (!FG.ok || !FG.hist[FG.cur_idx] || FG.w != w || FG.h != h) return 0;
+    const VkPipelineStageFlags2 CS = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, XF = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    VkImage src = FG.hist[FG.cur_idx];
+    img_barrier(cb, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                CS | XF, 0, XF, VK_ACCESS_2_TRANSFER_READ_BIT);
+    VkImageBlit r = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                     .srcOffsets = {{0, 0, 0}, {(int32_t)w, (int32_t)h, 1}},
+                     .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                     .dstOffsets = {{0, 0, 0}, {(int32_t)w, (int32_t)h, 1}}};
+    vkCmdBlitImage(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_swap_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &r, VK_FILTER_NEAREST);
+    img_barrier(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                XF, 0, CS, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    return 1;
 }
 
 int vk_fg_interp_record(VkCommandBuffer cb, float alpha, VkImage dst_swap_img, uint32_t w, uint32_t h) {
-    if (!FG.ok || FG.hist_count < 2 || FG.w != w || FG.h != h) return 0;
+    if (!vk_fg_can_interp(w, h)) return 0;
     const VkPipelineStageFlags2 CS = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, XF = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
     img_barrier(cb, FG.out, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                 XF | CS, 0, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
@@ -196,7 +221,7 @@ int vk_fg_interp_record(VkCommandBuffer cb, float alpha, VkImage dst_swap_img, u
         .alpha = alpha,
         .flow_scale = (float)flow_pct / 100.0f,
         .still_thresh = still_on ? 0.018f : 0.0f,
-        .cut_thresh = 0.34f,
+        .cut_thresh = 0.24f,
         .width = w,
         .height = h,
     };
@@ -216,7 +241,7 @@ int vk_fg_interp_record(VkCommandBuffer cb, float alpha, VkImage dst_swap_img, u
     return 1;
 }
 
-void vk_fg_reset_history(void) { FG.hist_count = 0; }
+void vk_fg_reset_history(void) { __atomic_store_n(&FG.hist_count, 0, __ATOMIC_RELEASE); }
 
 uint64_t vk_fg_generated_frames(void) { return __atomic_load_n(&FG.gen_frames, __ATOMIC_RELAXED); }
 

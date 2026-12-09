@@ -555,7 +555,9 @@ int vk_fg_active_multiplier(void) {
     return m > 1 ? m : 1;
 }
 
-int vk_fg_history_ready(void) { return __atomic_load_n(&g_fg_hist_ready, __ATOMIC_RELAXED); }
+int vk_fg_history_ready(void) {
+    return __atomic_load_n(&g_fg_hist_ready, __ATOMIC_ACQUIRE) && vk_fg_can_interp(0, 0);
+}
 
 static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {
     const char *e = cfg_value("TOTK_VK_PRESENT");
@@ -1117,7 +1119,8 @@ int vk_present_fg_frame(float alpha) {
     if (!c) return 0;
     int ok = 0;
     plat_rmutex_lock(&g_pl);
-    if (!g_sc || wsys_minimized() || plat_cas32(&g_dirty, 0, 0) || !g_fg_hist_ready || g_sc_n < 3) goto out;
+    if (!g_sc || wsys_minimized() || plat_cas32(&g_dirty, 0, 0) || !g_fg_hist_ready ||
+        !vk_fg_can_interp(g_sc_ext.width, g_sc_ext.height) || g_sc_n < 3) goto out;
 
     unsigned slot = g_frame % FRAMES;
     if (vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 1000000000ull) != VK_SUCCESS) goto out;
@@ -1149,7 +1152,7 @@ int vk_present_fg_frame(float alpha) {
                  VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
                  VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     ok = vk_fg_interp_record(cb, alpha, dst, g_sc_ext.width, g_sc_ext.height);
-    if (!ok) {
+    if (!ok && !vk_fg_blit_cur_record(cb, dst, g_sc_ext.width, g_sc_ext.height)) {
         VkClearColorValue black = {.float32 = {0, 0, 0, 1}};
         VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);

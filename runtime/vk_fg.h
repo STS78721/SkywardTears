@@ -12,7 +12,13 @@ int vk_fg_capture_record(VkCommandBuffer cb, VkImage src_swap_img, VkImageLayout
 // (expected in TRANSFER_DST_OPTIMAL, left in TRANSFER_DST_OPTIMAL). Returns 1 on success.
 int vk_fg_interp_record(VkCommandBuffer cb, float alpha, VkImage dst_swap_img, uint32_t w, uint32_t h);
 
-// Resets history validity (e.g. on swapchain rebuild or mode toggle).
+// Non-black fallback: blits the latest captured real frame into dst_swap_img if available. Returns 1 on success.
+int vk_fg_blit_cur_record(VkCommandBuffer cb, VkImage dst_swap_img, uint32_t w, uint32_t h);
+
+// Returns 1 when FG has >=2 valid frames matching w x h (or any size when w == 0) ready for interpolation.
+int vk_fg_can_interp(uint32_t w, uint32_t h);
+
+// Resets history validity (e.g. on swapchain rebuild, teleport/scene cut, or mode toggle).
 void vk_fg_reset_history(void);
 
 // Releases all GPU resources (called in gfx_window_release_vk).

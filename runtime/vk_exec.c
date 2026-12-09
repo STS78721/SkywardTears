@@ -528,18 +528,36 @@ static int tfr_recent(const VkExecTarget *t, uint64_t stamp) {
     return r;
 }
 
+// No frame before the current one rendered the target.
+static int tfr_first(const VkExecTarget *t, uint64_t stamp) {
+    plat_mutex_lock(&tfr_lock);
+    const TargetFrames *e = tfr_find(t);
+    int r = !e || !(e->last == stamp ? e->prev : e->last);
+    plat_mutex_unlock(&tfr_lock);
+    return r;
+}
+
+// With any, a recent depth target alone does not make the pass per-frame when a colour target is rendered for the
+// first time (item/Fuse icon captures). A large recurring scene/shadow target (>= 512x512) that has been rendered in
+// an earlier frame (!tfr_first) is also treated as per-frame so the first gameplay frame after a teleport loading
+// screen does not stall 150 ms as one-shot while background GPL workers finish its pipeline.
 int vk_exec_targets_recent(VkExec *ex, int any) {
     resolve_rt(ex);
     uint64_t stamp = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
-    int n = 0, recent = 0;
+    int n = 0, color = 0, depth = 0, color_first = 0, scene_seen = 0;
     for (int i = 0; i < 9; i++) {
         const VkExecTarget *t = i < 8 ? &ex->color[i] : &ex->depth;
         if (!t->image) continue;
         n++;
-        if (tfr_recent(t, stamp)) recent++;
+        if (tfr_recent(t, stamp)) *(i < 8 ? &color : &depth) = 1;
         else if (!any) return 0;
+        else {
+            int first = tfr_first(t, stamp);
+            if (i < 8 && first) color_first = 1;
+            else if (!first && t->width >= 512 && t->height >= 512) scene_seen = 1;
+        }
     }
-    return any ? recent > 0 : n > 0;
+    return any ? color || ((depth || scene_seen) && !color_first) : n > 0;
 }
 
 // One line naming each target of the current pass: format, extent, layer and the two frames it was last rendered in

@@ -2928,6 +2928,55 @@ void *vk_staging(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc) {
                          &stg_pool, &stg_pool_tried, "staging", buf, alloc);
 }
 
+// Dedicated VMA pool for own-memory game textures (64 MiB blocks by default, TOTK_TEX_BLOCK_MIB, 0 = default pools).
+// Images >= quarter block, dedicated-preferred images, or incompatible memory types get dedicated memory.
+static VmaPool tex_pool;
+static uint32_t tex_type;
+static VkDeviceSize tex_block;
+static int tex_pool_tried;
+
+static void tex_pool_init(VkCtx *c, const VkImageCreateInfo *ci) {
+    plat_once(&cmd_once, cmd_init, NULL);
+    plat_rmutex_lock(&cmd_lock);
+    if (!tex_pool_tried) {
+        tex_block = (VkDeviceSize)cfg_int("TOTK_TEX_BLOCK_MIB") << 20;
+        VmaAllocationCreateInfo aci = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        VmaPoolCreateInfo pi = {.blockSize = tex_block};
+        if (tex_block && vmaFindMemoryTypeIndexForImageInfo(c->vma, ci, &aci, &tex_type) == VK_SUCCESS) {
+            pi.memoryTypeIndex = tex_type;
+            if (vmaCreatePool(c->vma, &pi, &tex_pool) != VK_SUCCESS) tex_pool = NULL;
+        }
+        if (tex_pool) {
+            vk_headroom_pool(tex_pool, tex_type, tex_block);
+            rt_log("vk: texture pool: blocks of %llu MiB in memory type %u; images of %llu MiB or more get memory of "
+                   "their own (TOTK_TEX_BLOCK_MIB)", (unsigned long long)(tex_block >> 20), tex_type,
+                   (unsigned long long)(tex_block >> 22));
+        } else {
+            rt_log("vk: texture pool %s: textures go to the default pools (TOTK_TEX_BLOCK_MIB)",
+                   tex_block ? "unavailable" : "off");
+        }
+        __atomic_store_n(&tex_pool_tried, 1, __ATOMIC_RELEASE);
+    }
+    plat_rmutex_unlock(&cmd_lock);
+}
+
+VkResult vk_texture_image(const VkImageCreateInfo *ci, VkImage *img, VmaAllocation *alloc) {
+    VkCtx *c = vk_ctx();
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    if (!__atomic_load_n(&tex_pool_tried, __ATOMIC_ACQUIRE)) tex_pool_init(c, ci);
+    if (tex_pool) {
+        VkDeviceImageMemoryRequirements q = {.sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS, .pCreateInfo = ci};
+        VkMemoryDedicatedRequirements dr = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+        VkMemoryRequirements2 mr = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dr};
+        vkGetDeviceImageMemoryRequirements(c->device, &q, &mr);
+        if (dr.requiresDedicatedAllocation || dr.prefersDedicatedAllocation || mr.memoryRequirements.size >= tex_block / 4)
+            ai.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+        else if (mr.memoryRequirements.memoryTypeBits >> tex_type & 1)
+            ai = (VmaAllocationCreateInfo){.usage = VMA_MEMORY_USAGE_UNKNOWN, .pool = tex_pool};
+    }
+    return vmaCreateImage(c->vma, ci, &ai, img, alloc, NULL);
+}
+
 uint64_t vk_upload_flush(int wait) {
     plat_once(&cmd_once, cmd_init, NULL);
     plat_rmutex_lock(&cmd_lock);
@@ -3059,6 +3108,10 @@ void vk_mem_shutdown(void) {
     if (stg_wc_pool) vmaDestroyPool(c->vma, stg_wc_pool);
     stg_wc_pool = NULL;
     stg_wc_pool_tried = 0;
+    vk_headroom_pool(NULL, 0, 0);
+    if (tex_pool) vmaDestroyPool(c->vma, tex_pool);
+    tex_pool = NULL;
+    tex_pool_tried = 0;
     plat_rmutex_unlock(&cmd_lock);
     plat_mutex_lock(&pool_lock);
     for (int i = 0; i < pool_index.n; i++) destroy_rec(c, pool_index.e[i].buf);
