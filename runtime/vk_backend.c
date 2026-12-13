@@ -32,129 +32,217 @@
 #include "vk_dlaa.h"
 #include "vk_exec.h"
 #include "vk_fg.h"
+#include "vk_fsr_fg.h"
+#include "vk_xefg.h"
 #include "vk_xess.h"
 #include "platform/platform.h"
 
 #define WEAK __attribute__((weak))
 
-typedef struct { VkImage image; VkFormat format; int w, h, has_crop, crop[4]; uint64_t frame, at, queued, value, pid; } PresentJob;
+typedef struct { VkImage image; VkFormat format; int w, h, has_crop, crop[4]; uint64_t addr, size, frame, at, queued, value, pid; } PresentJob;
+typedef struct { VkPresentTicket ticket; uint64_t frame, at, queued; } FlipJob;
 
 static PlatMutex pl = PLAT_MUTEX_INIT;
 static PlatCond pcv = PLAT_COND_INIT;   // job queued, job taken, job submitted
 static PresentJob job;
+static uint64_t active_addr, active_size;
 static int pending, busy, present_thread;
 
-// Sleeps on a high-resolution timer to 1 ms before at, then yields until at: the timer alone wakes up to ~0.5 ms late.
+// Decoupled display pacer / flip thread: holds each already-blitted swapchain image until its pacer timestamp j.at
+// (and interleaves optical-flow Frame Generation frames) without ever blocking present_main or vk_present_drain().
+static PlatMutex fl = PLAT_MUTEX_INIT;
+static PlatCond fcv = PLAT_COND_INIT;
+static FlipJob fq;
+static int fq_n, flip_busy, flip_thread;
+
+// Sleeps on a high-resolution timer to 1 ms before at, then yields/pauses until at: the timer alone wakes ~0.5 ms late.
 static void wait_until(uint64_t at) {
     uint64_t now = kern_now_ns();
-    if (at > now + 1500000) plat_wait_ns(at - now - 1000000);
-    while (kern_now_ns() < at) plat_yield();
-}
-
-// Like wait_until, but returns 0 immediately if the next real frame has already arrived (pending != 0)
-// so Frame Generation sub-frame pacing can never stall the game thread.
-static int wait_until_or_pending(uint64_t at) {
-    plat_mutex_lock(&pl);
-    while (!pending) {
-        uint64_t now = kern_now_ns();
-        if (now >= at) break;
-        uint64_t rem = at - now;
-        if (rem > 1500000ull) {
-            plat_cond_wait_ns(&pcv, &pl, rem - 1000000ull);
-        } else {
-            plat_mutex_unlock(&pl);
-            plat_yield();
-            plat_mutex_lock(&pl);
-        }
+    if (at > now + 1500000ull) plat_wait_ns(at - now - 1000000ull);
+    for (;;) {
+        now = kern_now_ns();
+        if (now >= at) return;
+        if (at - now > 200000ull) plat_yield();
+        else plat_pause();
     }
-    int still_free = !pending;
-    plat_mutex_unlock(&pl);
-    return still_free;
 }
 
-// TOTK_PRESENT_HOLD: 1 holds the host present until the pacer's display time (back-edge pacing), 0 sends it once the
-// blit is submitted and leaves the pacing to nvnWindowAcquireTexture alone. Unset: 1 for TotK, 0 for Bananza. While
-// this thread holds frame N, the present of frame N+1 stays queued and every vk_present_drain waits for it. Bananza's
-// job workers drain on their reads of GPU-written storage (vk_be_guest_read), so the wait for the display landed in
-// the middle of the game's frame work; its frame-rate controller counted it as work and asked for 3 vsyncs (20 fps)
-// for about two minutes of the scripted test. Without the hold, a 200 s run of that test asked for 1 vsync on 5,770 of
-// its first 5,900 frames (29 at 3, against 2,558 with the hold) and averaged 58.8 fps.
+// TOTK_PRESENT_HOLD: 1 holds the host present on flip_main until the pacer's display time (back-edge pacing), 0 sends
+// it once its blit is submitted. Because flip_main is decoupled from present_main, holding the flip never blocks
+// vk_present_drain() or the game's render/job threads.
 static int present_hold(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = cfg_get("TOTK_PRESENT_HOLD");
         const RtGameProfile *gp = game_profile();
-        int is_dkb = gp && gp->short_name && !strcmp(gp->short_name, "dkb");
-        on = e && *e ? strcmp(e, "0") != 0 : !is_dkb;
+        int no_hold = gp && gp->short_name && !strcmp(gp->short_name, "dkb");
+        on = e && *e ? strcmp(e, "0") != 0 : !no_hold;
         rt_log("vk: the host present %s (TOTK_PRESENT_HOLD=%d)",
                on ? "waits for the pacer's display time" : "goes out once its blit is submitted", on);
     }
     return on;
 }
 
-static void present_main(void *arg) {
+static void flip_main(void *arg) {
     (void)arg;
     perf_core_thread(PCORE_PRESENT);
     uint64_t last = 0, last_queued = 0;
+    plat_mutex_lock(&fl);
+    for (;;) {
+        while (!fq_n) plat_cond_wait(&fcv, &fl);
+        FlipJob fj = fq;
+        fq_n = 0;
+        flip_busy = 1;
+        plat_cond_broadcast(&fcv);
+        plat_mutex_unlock(&fl);
+
+        uint64_t t0 = kern_now_ns();
+        uint64_t t_grid = 0, t_fg_sub = 0;
+        int fg_mult = vk_fg_active_multiplier();
+        if (fg_mult > 1 && fj.ticket.fg_ready && !vk_fsr_fg_active() && !vk_xefg_active()) {
+            double lim_hz = frame_step_limit_hz();
+            uint64_t period = (lim_hz >= 20.0 && lim_hz <= 240.0) ? (uint64_t)(1000000000.0 / lim_hz) : 16666667ull;
+            uint64_t sub_period = period / (uint64_t)fg_mult;
+            // Lead optical-flow submission by its measured GPU compute time + ~180 us CPU submit cost so interpolated
+            // scanout lands squarely on the even 1/(fps*fg_mult) grid alongside the already-blitted real frame
+            // (eliminates WOLED VRR sawtooth gamma flicker).
+            uint64_t fg_lead = vk_present_fg_gpu_ns() + 180000ull;
+            if (fg_lead > sub_period / 2) fg_lead = sub_period / 2;
+
+            // If this real frame already missed its grid deadline (game hitch), flip it immediately rather than
+            // piling an extra +period wait on top of the hitch (which dropped VRR monitors below 48 Hz into LFC).
+            if (last && t0 < last + period + 2000000ull && (t0 <= last || (t0 - last) <= 67000000ull)) {
+                uint64_t t_target = last + period;
+                uint64_t min_gap = (sub_period * 3ull) / 4ull;
+                for (int k = 1; k < fg_mult; k++) {
+                    uint64_t t_k = last + (period * (uint64_t)k) / (uint64_t)fg_mult;
+                    uint64_t t_submit = t_k > fg_lead ? (t_k - fg_lead) : t_k;
+                    uint64_t now = kern_now_ns();
+                    if (now + fg_lead + min_gap <= t_target) {
+                        if (t_submit > now) wait_until(t_submit);
+                        vk_present_fg_frame_ticket((float)k / (float)fg_mult, &fj.ticket);
+                        t_fg_sub = kern_now_ns();
+                    }
+                }
+                uint64_t t_real_submit = t_target > 100000ull ? (t_target - 100000ull) : t_target;
+                if (t_real_submit > kern_now_ns()) wait_until(t_real_submit);
+                t_grid = t_target;
+            }
+        } else if (present_hold() && fj.at && !fj.ticket.xefg_mode) {
+            wait_until(fj.at);
+        }
+
+        uint64_t t1 = kern_now_ns();
+        vk_present_flip_ticket(&fj.ticket);
+        uint64_t t1_after = kern_now_ns();
+        if (rt_trace & RT_TRACE_PRESENT) {
+            if (t_fg_sub && last)
+                rt_log("present: frame %llu interval %.3f ms (fg_sub %.3f + gpu %.3f = est %.3f ms), game %.3f ms, waited %.3f ms",
+                       (unsigned long long)fj.frame, (t1_after - last) / 1e6,
+                       (t_fg_sub - last) / 1e6, vk_present_fg_gpu_ns() / 1e6,
+                       ((t_fg_sub - last) + vk_present_fg_gpu_ns()) / 1e6,
+                       last_queued ? (fj.queued - last_queued) / 1e6 : 0.0, (t1 - t0) / 1e6);
+            else
+                rt_log("present: frame %llu interval %.3f ms, game %.3f ms, waited %.3f ms, %.3f ms past target",
+                       (unsigned long long)fj.frame, last ? (t1_after - last) / 1e6 : 0.0,
+                       last_queued ? (fj.queued - last_queued) / 1e6 : 0.0, (t1 - t0) / 1e6,
+                       fj.at && t1 > fj.at ? (t1 - fj.at) / 1e6 : 0.0);
+        }
+        // Phase-lock `last` to `t_grid` when within ±2 ms so tiny submit jitter cannot drift the 120 Hz cadence.
+        if (t_grid && t1_after + 2000000ull >= t_grid && t1_after <= t_grid + 2000000ull) last = t_grid;
+        else last = t1_after;
+        last_queued = fj.queued;
+        vk_pipeline_autosave();   // starts the autosave thread once
+
+        plat_mutex_lock(&fl);
+        flip_busy = 0;
+        plat_cond_broadcast(&fcv);
+    }
+    return;
+}
+
+static void vk_flip_drain(void) {
+    plat_mutex_lock(&fl);
+    while (fq_n || flip_busy) plat_cond_wait(&fcv, &fl);
+    plat_mutex_unlock(&fl);
+}
+
+static void present_main(void *arg) {
+    (void)arg;
+    perf_core_thread(PCORE_PRESENT);
     plat_mutex_lock(&pl);
     for (;;) {
         while (!pending) plat_cond_wait(&pcv, &pl);
         PresentJob j = job;
         pending = 0;
         busy = 1;
+        active_addr = j.addr;
+        active_size = j.size;
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
+
+        // Wait if one already-blitted frame is still queued ahead of flip_main (caps queue depth at 1 queued + 1 pacing,
+        // keeping <=2 real swapchain images held and guaranteeing zero FG 4-slot history overwrite).
+        plat_mutex_lock(&fl);
+        if (!flip_thread) {
+            if (!plat_thread_spawn(flip_main, NULL, "vk flip", 0)) rt_fatal("vk: cannot start the flip thread");
+            flip_thread = 1;
+        }
+        while (fq_n) plat_cond_wait(&fcv, &fl);
+        plat_mutex_unlock(&fl);
+
         if (flight_on) vk_thumbs_frame(j.frame);
         vk_reflex_present_frame(j.pid);
         vk_reflex_submit_frame(j.pid);
-        vk_present_blit(j.image, VK_IMAGE_LAYOUT_GENERAL, j.format, j.w, j.h, j.has_crop ? j.crop : NULL);
+        VkPresentTicket ticket = {0};
+        vk_present_blit_ticket(j.image, VK_IMAGE_LAYOUT_GENERAL, j.format, j.w, j.h, j.has_crop ? j.crop : NULL,
+                               j.pid, &ticket);
         uint64_t f = vk_sync_submit(NULL, 0, 0); // no guest reports; this value only covers the blit
         if (j.value && f != j.value)
             rt_fatal("vk: the present of frame %llu signalled %llu, queued as %llu", (unsigned long long)j.frame,
                      (unsigned long long)f, (unsigned long long)j.value);
+
+        // Hand the blitted swapchain image to flip_main and immediately release vk_present_drain().
+        if (ticket.ok) {
+            plat_mutex_lock(&fl);
+            fq = (FlipJob){.ticket = ticket, .frame = j.frame, .at = j.at, .queued = j.queued};
+            fq_n = 1;
+            plat_cond_broadcast(&fcv);
+            plat_mutex_unlock(&fl);
+        } else if (vk_fsr_fg_active()) {
+            vk_pipeline_autosave();
+        }
         plat_mutex_lock(&pl);
         busy = 0;
+        active_addr = 0;
+        active_size = 0;
         plat_cond_broadcast(&pcv);
-        plat_mutex_unlock(&pl);
-        uint64_t t0 = kern_now_ns();
-        int fg_mult = vk_fg_active_multiplier();
-        if (fg_mult > 1 && vk_fg_history_ready()) {
-            double lim_hz = frame_step_limit_hz();
-            uint64_t period = (lim_hz >= 20.0 && lim_hz <= 240.0) ? (uint64_t)(1000000000.0 / lim_hz) : 16666667ull;
-            uint64_t t_target = (j.at && j.at > t0 && j.at <= t0 + period) ? j.at
-                              : (last && last + period > t0) ? (last + period) : t0;
-            uint64_t span = t_target > t0 ? (t_target - t0) : 0;
-            uint64_t step = span / (uint64_t)fg_mult;
-            for (int k = 1; k < fg_mult; k++) {
-                uint64_t t_k = t0 + step * (uint64_t)k;
-                if (!wait_until_or_pending(t_k)) break;
-                vk_present_fg_frame((float)k / (float)fg_mult);
-            }
-            wait_until_or_pending(t_target);
-        } else {
-            if (present_hold() && !vk_reflex_active()) wait_until(j.at);
-        }
-        uint64_t t1 = kern_now_ns();
-        vk_present_flip();
-        // TOTK_TRACE=present: one line per present: the host present's interval, the interval of the game's present
-        // calls (when the host present went out before back-edge pacing), the wait and how far past its target it went
-        if (rt_trace & RT_TRACE_PRESENT)
-            rt_log("present: frame %llu interval %.3f ms, game %.3f ms, waited %.3f ms, %.3f ms past target",
-                   (unsigned long long)j.frame, last ? (t1 - last) / 1e6 : 0.0,
-                   last_queued ? (j.queued - last_queued) / 1e6 : 0.0, (t1 - t0) / 1e6,
-                   j.at && t1 > j.at ? (t1 - j.at) / 1e6 : 0.0);
-        last = t1;
-        last_queued = j.queued;
-        vk_pipeline_autosave();   // starts the autosave thread once
-        plat_mutex_lock(&pl);
     }
     return;
+}
+
+static int present_ranges_overlap(uint64_t a, uint64_t asz, uint64_t b, uint64_t bsz) {
+    if (!asz || !bsz) return 1;
+    uint64_t a_end = a > UINT64_MAX - asz ? UINT64_MAX : a + asz;
+    uint64_t b_end = b > UINT64_MAX - bsz ? UINT64_MAX : b + bsz;
+    return a < b_end && b < a_end;
 }
 
 void vk_present_drain(void) {
     uint64_t p0 = perf_begin();
     plat_mutex_lock(&pl);
     while (pending || busy) plat_cond_wait(&pcv, &pl);
+    plat_mutex_unlock(&pl);
+    perf_end(PERF_DRAIN, p0);
+}
+
+void vk_present_drain_range(uint64_t addr, uint64_t size) {
+    if (!addr || !size) { vk_present_drain(); return; }
+    uint64_t p0 = perf_begin();
+    plat_mutex_lock(&pl);
+    while ((pending && present_ranges_overlap(job.addr, job.size, addr, size)) ||
+           (busy && present_ranges_overlap(active_addr, active_size, addr, size)))
+        plat_cond_wait(&pcv, &pl);
     plat_mutex_unlock(&pl);
     perf_end(PERF_DRAIN, p0);
 }
@@ -166,7 +254,6 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
     static volatile int32_t n_skipped;
     vk_exec_frame_log(t, frame);
     vk_dlaa_frame();
-    vk_xess_frame();
     vk_mem_census(frame);
     if (vk_dump_armed) vk_dump_present(frame);
     __atomic_store_n(&gfx_counters.validation_errors, (uint64_t)vk_validation_errors_total(), __ATOMIC_RELAXED);
@@ -181,7 +268,8 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
         }
         return;
     }
-    PresentJob j = {.image = img->image, .format = img->format, .w = (int)img->width, .h = (int)img->height, .frame = frame,
+    PresentJob j = {.image = img->image, .format = img->format, .w = (int)img->width, .h = (int)img->height,
+                    .addr = img->addr, .size = t ? t->L.size : 0, .frame = frame,
                     .at = at_ns, .queued = queued, .value = value, .pid = pid};
     if (crop) {
         j.has_crop = 1;
@@ -198,7 +286,7 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
     pending = 1;
     plat_cond_broadcast(&pcv);
     plat_mutex_unlock(&pl);
-    if (rdoc_active()) { vk_present_drain(); rdoc_after_present(frame); }
+    if (rdoc_active()) { vk_present_drain(); vk_flip_drain(); rdoc_after_present(frame); }
 }
 
 // ---- Asynchronous replay
@@ -289,10 +377,10 @@ static void replay_main(void *arg) {
                          (unsigned long long)it.value);
             free(it.h);
         } else if (it.kind == RI_WRITE_BACK) {
-            vk_present_drain();
+            vk_present_drain_range(it.at, it.queued);
             vk_texture_write_back(it.at, it.queued);
         } else if (it.kind == RI_RELEASE) {
-            vk_present_drain();
+            vk_present_drain_range(it.tex ? (uintptr_t)it.tex->mem : 0, it.tex ? it.tex->L.size : 0);
             vk_texture_release(it.tex);
             free((void *)it.tex);
         } else if (it.kind == RI_TEX_REG) {
@@ -451,11 +539,16 @@ WEAK VkUsnap *vk_usnap_take(const uint64_t *handles, int n) { (void)handles, (vo
 WEAK void vk_usnap_install(VkUsnap *snap) { (void)snap; }
 
 static int vk_be_pool_init(pool_t *p) { vk_sync_start(); return vk_pool_init(p); }
-static void vk_be_pool_fini(pool_t *p) { vk_sync_start(); replay_drain(DR_POOL_FINI); vk_present_drain(); vk_pool_fini(p); }
+static void vk_be_pool_fini(pool_t *p) {
+    vk_sync_start();
+    replay_drain(DR_POOL_FINI);
+    vk_present_drain_range(p ? (uintptr_t)p->mem : 0, p ? p->size : 0);
+    vk_pool_fini(p);
+}
 static int vk_be_pool_map_virtual(pool_t *v, int n, const void *requests) {
     vk_sync_start();
     replay_drain(DR_MAP_VIRTUAL);
-    vk_present_drain();
+    vk_present_drain_range(v ? (uintptr_t)v->mem : 0, v ? v->size : 0);
     return vk_pool_map_virtual(v, n, requests);
 }
 // Asynchronous: descriptor pool slot updates are queued behind earlier submissions so reusing a texture or sampler
@@ -509,7 +602,7 @@ static void vk_be_sampler_register(const dpool_ref *pool, int id, const samp_par
 static void vk_be_texture_release(const tex_t *t) {
     vk_sync_start();
     if (!gfx_replay_async()) {
-        vk_present_drain();
+        vk_present_drain_range(t ? (uintptr_t)t->mem : 0, t ? t->L.size : 0);
         vk_texture_release(t);
         return;
     }
@@ -722,15 +815,15 @@ static void vk_be_guest_read(uint64_t addr, uint64_t size) {
             plat_mutex_unlock(&rl);
         }
     }
-    vk_present_drain();
+    vk_present_drain_range(addr, size);
     vk_texture_write_back(addr, size);
 }
 // After a fence wait: the value is done, so its replay is too; a later submission the replay records meanwhile marks
-// its targets with a later fence, which write_back_small leaves alone. No drain.
+// its targets with a later fence, which write_back_small leaves alone. Small mirrored targets are never the swapchain
+// present image, so no present drain is needed here.
 static void vk_be_cpu_synced(uint64_t fence) {
     if (!vk_texture_small_dirty()) return;
     vk_sync_start();
-    vk_present_drain();
     vk_texture_write_back_small(fence);
 }
 
@@ -770,6 +863,7 @@ void vk_backend_shutdown(void) {
     replay_drain(DR_FINISH);
     gfx_exit_log();
     vk_present_drain();
+    vk_flip_drain();
     vk_sync_shutdown();
     vk_mem_shutdown();
     vk_shutdown();

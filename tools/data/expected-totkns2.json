@@ -2,7 +2,7 @@
   "_comment": "The Legend of Zelda: Tears of the Kingdom - Switch 2 Edition (1.4.3) ExeFS. Hashes only; no game data.",
   "short_name": "totk",
   "display_name": "The Legend of Zelda: Tears of the Kingdom",
-  "port_version": "0.2.0",
+  "port_version": "0.3.0",
   "display_version": "1.4.3",
   "title_id": "0400F2C0115B6001",
   "wraps": [

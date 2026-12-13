@@ -65,6 +65,8 @@ double gfx_window_sdl_density(void) { return __atomic_load_n(&g_density_milli, _
 
 SDL_Window *gfx_window_sdl(void) { return g_win; }
 
+void gfx_window_sdl_run(void (*fn)(void *arg), void *arg) { run_on_window(fn, arg); }
+
 // ---- settings: size and fullscreen
 static char g_applied_size[32];
 static int g_applied_fs;
@@ -300,6 +302,15 @@ VkSurfaceKHR wsys_surface(VkInstance inst) {
 void wsys_client_size(int *w, int *h) {
     *w = *h = 0;
     if (g_win) SDL_GetWindowSizeInPixels(g_win, w, h);
+}
+
+void *wsys_native_hwnd(void) {
+#ifdef _WIN32
+    return g_win ? SDL_GetPointerProperty(SDL_GetWindowProperties(g_win), SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL)
+                 : NULL;
+#else
+    return NULL;
+#endif
 }
 
 int wsys_minimized(void) { return g_win && (SDL_GetWindowFlags(g_win) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)); }

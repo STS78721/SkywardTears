@@ -64,7 +64,15 @@ typedef struct Tex {
     uint8_t run;                  // frames in a row up to run_frame with a GPU write, counted up to WB_RUN
     uint64_t wr_fence;            // any entry: newest submission recorded to write its image (render, copy, clear,
                                   // storage binding); ReadTexels waits for it instead of draining the replay queue
+    uint64_t wr_seq;              // monotonic GPU write sequence across all textures (slot_resolve alias ordering)
     uint8_t listed;               // in owned[]
+    uint8_t host_copy;            // Vulkan 1.4 VK_IMAGE_USAGE_HOST_TRANSFER_BIT enabled (direct CPU->VRAM tiled upload)
+    uint8_t host_inited;          // layout transitioned UNDEFINED->GENERAL synchronously via vkTransitionImageLayout
+    VkBuffer rb_buf;              // reusable host-cached readback buffer for piggybacked wb_at_fence copies
+    VmaAllocation rb_alloc;
+    uint8_t *rb_map;
+    size_t rb_size;
+    uint64_t rb_fence;            // timeline fence whose submission recorded a copy of this image into rb_buf
     uint8_t *snap;                // a texture that fills no page: its storage bytes when the GPU write was recorded
     uint32_t wt_n;                // WriteTexels into the storage since the last upload
     struct Tex *rel_prev, *rel_next;   // while released: the list of released entries, oldest first
@@ -118,6 +126,7 @@ static Tex **owned;
 static int nowned, cowned;
 static uint64_t max_owned;   // largest storage size in owned[]
 static uint64_t gpu_writes;  // GPU writes into mirrored textures so far: Tex.gpu_seq
+static uint64_t tex_wr_seq;  // monotonic GPU write sequence for all textures: Tex.wr_seq
 // Bumped whenever the entry a slot resolves to can change: an entry created or destroyed, released or taken back into
 // use (the slot lookup and the follow of a finalized slot read only by_key, by_addr and the released flags).
 static uint32_t tex_gen = 1;
@@ -309,7 +318,9 @@ static VkDeviceSize image_size(const VkImageCreateInfo *ci) {
 // Depth starts at 1 (far with a 0..1 range). A private sun map that never gets an NVN clear stays at this
 // value; LESS depth writes can then land. Starting at 0 rejected every fragment (nothing is less than 0).
 static void init_image(Tex *e, VkCommandBuffer cb) {
-    VkImageMemoryBarrier2 ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_NONE,
+    VkImageMemoryBarrier2 ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                .srcStageMask = e->bound_to ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_NONE,
+                                .srcAccessMask = e->bound_to ? VK_ACCESS_2_MEMORY_WRITE_BIT : 0,
                                 .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                 .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                                 .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
@@ -331,6 +342,27 @@ static void init_image(Tex *e, VkCommandBuffer cb) {
         vkCmdClearColorImage(cb, e->pub.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rg);
         barrier(cb, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
     }
+}
+
+static int host_init_image(Tex *e);
+
+// Pool-bound images alias VkDeviceMemory that earlier passes in the same submission/part may still read via
+// another descriptor. Recording init_image() into vk_upload_begin() executes before the current command-buffer
+// part starts, clobbering live aliased memory written in an earlier split part before this part reads it.
+// Record pool-bound image initialization inline at the exact replay position instead.
+static void init_image_now(Tex *e) {
+    if (host_init_image(e)) return;
+    if (e->bound_to) {
+        int reopen;
+        VkCommandBuffer cb = vk_exec_inline_begin(&reopen);
+        if (cb) {
+            init_image(e, cb);
+            vk_exec_inline_end(reopen);
+            return;
+        }
+    }
+    init_image(e, vk_upload_begin());
+    vk_upload_end();
 }
 
 // defer_init: the caller records the image's first transition (init_image or alias_copy).
@@ -368,6 +400,24 @@ static int shadow_scale_of(const nvn_texdesc *d, const TexVkFormat *f, uint32_t 
 }
 
 static int evict_vram_oom(int include_gpu_owned);
+
+static int host_init_image(Tex *e) {
+    VkCtx *c = vk_ctx();
+    if (!e->host_copy || !c->has_host_image_copy || !c->transition_image_layout ||
+        !e->pub.mirrored || e->bound_to || e->f.depth || e->f.stencil)
+        return 0;
+    VkHostImageLayoutTransitionInfo tr = {
+        .sType = VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO,
+        .image = e->pub.image,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .subresourceRange = {e->pub.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS},
+    };
+    if (c->transition_image_layout(c->device, 1, &tr) != VK_SUCCESS)
+        return 0;
+    e->host_inited = 1;
+    return 1;
+}
 
 static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     static volatile int32_t n_unmapped, n_unsupported, n_failed, n_unbound, n_thick, n_oom_evict;
@@ -493,11 +543,31 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     int fb_usage = c->feedback == VK_FEEDBACK_LAYOUT && !block_views &&
                    (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT));
     if (fb_usage) ci.usage = usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+    // Vulkan 1.4 host_image_copy: allow direct CPU->VRAM tiled uploads & host layout transitions for small/medium
+    // mirrored non-attachable color textures (never render targets, GPU-ASTC, storage, display/compressible, or >4 MiB).
+    int host_copy = 0;
+    if (c->has_host_image_copy && !ds && samples == 1 && !block_views && tex_mirrored(t) && !nvn_gpu_only(k->addr) &&
+        !(f.astc_bw && vk_astc_gpu()) && L.size <= (4ull << 20) &&
+        !(usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) &&
+        !(d->flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) {
+        VkFormatProperties3 fp3 = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+        VkFormatProperties2 fp2 = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &fp3};
+        vkGetPhysicalDeviceFormatProperties2(c->phys, ci.format, &fp2);
+        if (fp3.optimalTilingFeatures & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT) {
+            VkImageFormatProperties ifp;
+            if (vkGetPhysicalDeviceImageFormatProperties(c->phys, ci.format, ci.imageType, ci.tiling,
+                                                         ci.usage | VK_IMAGE_USAGE_HOST_TRANSFER_BIT, ci.flags, &ifp) == VK_SUCCESS) {
+                ci.usage = usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+                host_copy = 1;
+            }
+        }
+    }
     Tex *e = calloc(1, sizeof *e);
     if (!e) rt_fatal("vk: out of memory for a texture");
     e->key = *k;
     e->t = *t;
     e->f = f;
+    e->host_copy = (uint8_t)host_copy;
     e->pub.addr = k->addr;
     VkImage img = VK_NULL_HANDLE;
     if (scale == 1 && nvn_gpu_only(k->addr)) {   // storage in a physical or virtual pool: alias the pool memory (section 3.2)
@@ -581,10 +651,7 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     p->dsmode = (uint8_t)(d->set_dsmode ? d->dsmode : NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH);
     p->scale = (uint8_t)scale;
 
-    if (!defer_init) {
-        init_image(e, vk_upload_begin());
-        vk_upload_end();
-    }
+    if (!defer_init) init_image_now(e);
     return e;
 }
 
@@ -698,6 +765,14 @@ static void destroy_tex(Tex *e) {
             if (p->next_at == e) { p->next_at = e->next_at; break; }
     }
     if (e->released) nreleased--, rel_unlink(e);
+    if (e->rb_buf) {
+        vk_defer_buffer_at(e->rb_buf, e->rb_alloc, e->rb_fence);
+        e->rb_buf = VK_NULL_HANDLE;
+        e->rb_alloc = NULL;
+        e->rb_map = NULL;
+        e->rb_size = 0;
+        e->rb_fence = 0;
+    }
     if (e->pub.image) {
         vk_exec_image_gone(e->pub.image);
         vk_defer_image(e->pub.image, e->alloc);
@@ -778,6 +853,13 @@ static int evict_vram_oom(int include_gpu_owned) {
         vk_mem_collect();
     }
     return dropped;
+}
+
+int vk_texture_evict_oom_locked(void) {
+    int n = evict_vram_oom(0);
+    if (!n) n += evict_vram_oom(1);
+    vk_mem_collect();
+    return n;
 }
 
 // ---------------------------------------------------------------- uploads
@@ -911,7 +993,12 @@ static void upload(Tex *e) {
     int agpu = astc && vk_astc_gpu(), acheck = agpu && vk_astc_mode() == VK_ASTC_CHECK;   // raw blocks to the GPU
     uint32_t n = levels * layers, k = 0;
     VkDeviceSize up_sz = 0;
-    int bl_gpu = !linear && !rgb && !acheck && !(e->f.depth && e->f.stencil) && (!astc || agpu) && vk_deswizzle_gpu_on();
+    int can_hic = !e->uploaded && !e->wr_fence && e->host_copy && e->host_inited && !agpu && !acheck &&
+                  e->pub.aspect == VK_IMAGE_ASPECT_COLOR_BIT && vk_ctx()->has_host_image_copy;
+    // For small/medium non-ASTC first uploads (<= 256 KiB, or linear/RGB), prefer zero-submit Vulkan 1.4 host_image_copy
+    // over GPU compute deswizzle to avoid staging allocation + upload batch lock + queue submit overhead.
+    int bl_gpu = !linear && !rgb && !acheck && !(e->f.depth && e->f.stencil) && (!astc || agpu) && vk_deswizzle_gpu_on() &&
+                 !(can_hic && !astc && t->L.size <= (256ull << 10));
     int gpu_done = !acheck && upload_all_zero(e);
     if (!gpu_done && bl_gpu) {
         VkBlRegion *bl_rg = calloc(n, sizeof *bl_rg);
@@ -973,6 +1060,70 @@ static void upload(Tex *e) {
                 total += (out + 15) & ~15ull;
                 decoded += texels * 4;
             }
+        if (can_hic) {
+            uint8_t *cpu_buf = malloc(total ? (size_t)total : 1);
+            VkMemoryToImageCopy *hr = calloc(n, sizeof *hr);
+            if (cpu_buf && hr) {
+                k = 0;
+                for (uint32_t lv = 0; lv < levels; lv++)
+                    for (uint32_t ly = 0; ly < layers; ly++, k++) {
+                        uint32_t w = rg[k].imageExtent.width, h = rg[k].imageExtent.height, sl = rg[k].imageExtent.depth;
+                        uint32_t rb = (w + bw - 1) / bw * (uint32_t)bpb, rows = (h + bh - 1) / bh;
+                        size_t raw = (size_t)rb * rows * sl;
+                        uint8_t *dst = cpu_buf + rg[k].bufferOffset, *tmp = (astc && !agpu) || rgb ? malloc(raw) : NULL;
+                        if (nvn_deswizzle(d, lv, ly, t->mem, tmp ? tmp : dst, rb)) {
+                            log_limited(&n_bad, "texture %#llx fmt %#x target %d: level %u layer %u has no CPU layout; uploaded as zeros",
+                                        (unsigned long long)e->pub.addr, d->format, d->target, lv, ly);
+                            memset(tmp ? tmp : dst, 0, raw);
+                        }
+                        uint32_t mrl, mih;
+                        if (astc) {
+                            uint64_t a0 = perf_begin();
+                            for (uint32_t z = 0; z < sl; z++)
+                                astc_decode_ldr_mt(tmp + (size_t)z * rb * rows, w, h, e->f.astc_bw, e->f.astc_bh, e->f.astc_srgb,
+                                                   dst + (size_t)z * w * h * 4);
+                            perf_end(PERF_ASTC, a0);
+                            mrl = w; mih = h;
+                        } else if (rgb) {
+                            expand_rgb(d->format, tmp, dst, (size_t)w * h * sl);
+                            mrl = w; mih = h;
+                        } else {
+                            mrl = rb / (uint32_t)bpb * (uint32_t)bw;
+                            mih = rows * (uint32_t)bh;
+                        }
+                        free(tmp);
+                        hr[k] = (VkMemoryToImageCopy){
+                            .sType = VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY,
+                            .pHostPointer = dst,
+                            .memoryRowLength = mrl,
+                            .memoryImageHeight = mih,
+                            .imageSubresource = rg[k].imageSubresource,
+                            .imageOffset = {0, 0, 0},
+                            .imageExtent = rg[k].imageExtent,
+                        };
+                    }
+                VkCopyMemoryToImageInfo hi = {
+                    .sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO,
+                    .dstImage = e->pub.image,
+                    .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                    .regionCount = n,
+                    .pRegions = hr,
+                };
+                if (vk_ctx()->copy_memory_to_image(vk_ctx()->device, &hi) == VK_SUCCESS) {
+                    static uint64_t hic_n, hic_bytes;
+                    uint64_t cnt = __atomic_add_fetch(&hic_n, 1, __ATOMIC_RELAXED);
+                    uint64_t totb = __atomic_add_fetch(&hic_bytes, total, __ATOMIC_RELAXED);
+                    if (cnt == 1 || cnt == 100 || cnt == 500 || cnt % 2000 == 0)
+                        rt_log("vk14: host_image_copy direct uploads=%llu (%.2f MiB, zero staging/submit)",
+                               (unsigned long long)cnt, totb / 1048576.0);
+                    gpu_done = 1;
+                    up_sz = 0; // no GPU staging batch bytes consumed
+                }
+            }
+            free(hr);
+            free(cpu_buf);
+        }
+        if (!gpu_done) {
         VkCommandBuffer cb = vk_upload_begin();
         VkBuffer sb, rbuf = VK_NULL_HANDLE;
         VmaAllocation ralloc = NULL;
@@ -1033,6 +1184,7 @@ static void upload(Tex *e) {
             vmaDestroyBuffer(vk_ctx()->vma, rbuf, ralloc);
         }
         free(raw_copy);
+        }
         free(ar);
         free(rg);
     }
@@ -1363,9 +1515,13 @@ static Tex *entry_of(const tex_t *t) {
         // GPU-written content is the alias source, preferring the one that differs only in swizzle (same_but_swizzle)
         int alias = 0;
         Tex *src = NULL;
+        uint64_t rec_f = vk_exec_recording_fence();
         for (Tex *p = nvn_hm_get(&by_addr, &k.addr), *nx; p; p = nx) {
             nx = p->next_at;
-            if (p->released) { destroy_tex(p); continue; }
+            if (p->released) {
+                if (!p->wr_seq || (rec_f > 2 && p->wr_fence + 2 < rec_f)) destroy_tex(p);
+                continue;
+            }
             alias = 1;
             if (tex_alias && (!src || (same_but_swizzle(&p->key, &k) && !same_but_swizzle(&src->key, &k))) &&
                 alias_compatible(e, p) && alias_has_gpu_content(p))
@@ -1377,6 +1533,7 @@ static Tex *entry_of(const tex_t *t) {
         } else if (tex_alias) {
             if (src && alias_copy(e, src)) {
                 n_alias_copied++;
+                e->wr_seq = ++tex_wr_seq;
                 if (e->pub.mirrored) {   // the content is src's GPU render, newer than the storage bytes
                     vk_mem_changed(e->pub.addr, e->t.L.size, 0, &e->wgen);
                     e->uploaded = 1;
@@ -1385,8 +1542,7 @@ static Tex *entry_of(const tex_t *t) {
                     e->gpu_gen = e->cpu_gen = e->merge_gen = e->wgen;
                 }
             } else {
-                init_image(e, vk_upload_begin());
-                vk_upload_end();
+                init_image_now(e);
                 if (alias) {
                     if (e->pub.mirrored) n_alias_upload++;
                     else n_alias_uninit++;
@@ -1410,6 +1566,7 @@ static Tex *entry_of(const tex_t *t) {
                 e->gpu_levels = 0;
                 e->gpu_dirty = 0;
                 e->uploaded = 0;
+                e->host_inited = 0;
                 e->hashed = 0;
                 e->wgen = e->cpu_gen = e->merge_gen = 0;
             }
@@ -1476,6 +1633,7 @@ static void gpu_written_levels(const tex_t *t, uint32_t level_mask) {
         e->gpu_levels |= level_mask;
         uint64_t f = vk_exec_recording_fence();
         if (f > e->wr_fence) e->wr_fence = f;
+        e->wr_seq = ++tex_wr_seq;
         if (e->pub.mirrored) {
             e->gpu_dirty = 1;
             storage_rewritten(e, 0, &e->gpu_gen);   // CPU writes up to here are older than this render
@@ -1581,6 +1739,32 @@ void vk_texture_register(const dpool_ref *pool, int id, const tex_t *t, const vi
     unlock();
 }
 
+static int vk_format_srgb_compat(VkFormat a, VkFormat b) {
+    if (a == b) return 1;
+    switch (a) {
+    case VK_FORMAT_R8_UNORM: return b == VK_FORMAT_R8_SRGB;
+    case VK_FORMAT_R8_SRGB: return b == VK_FORMAT_R8_UNORM;
+    case VK_FORMAT_R8G8B8A8_UNORM: return b == VK_FORMAT_R8G8B8A8_SRGB;
+    case VK_FORMAT_R8G8B8A8_SRGB: return b == VK_FORMAT_R8G8B8A8_UNORM;
+    case VK_FORMAT_B8G8R8A8_UNORM: return b == VK_FORMAT_B8G8R8A8_SRGB;
+    case VK_FORMAT_B8G8R8A8_SRGB: return b == VK_FORMAT_B8G8R8A8_UNORM;
+    default: return 0;
+    }
+}
+
+static int slot_alias_compatible(const tex_t *want, const TexVkFormat *want_f, int want_f_ok, const Tex *p) {
+    if (want->d.target != p->t.d.target) return 0;
+    if (want->d.width != p->t.d.width || want->d.height != p->t.d.height || want->d.depth != p->t.d.depth) return 0;
+    uint32_t ws = want->d.samples > 1 ? want->d.samples : 1;
+    uint32_t ps = p->t.d.samples > 1 ? p->t.d.samples : 1;
+    if (ws != ps) return 0;
+    if (!want_f_ok) return want->d.format == p->t.d.format;
+    int want_ds = want_f->depth || want_f->stencil;
+    int p_ds = p->f.depth || p->f.stencil;
+    if (want_ds != p_ds) return 0;
+    return vk_format_srgb_compat(want_f->vk, p->f.vk);
+}
+
 // The entry slot s resolves to, and the view and has_view a caller gets with it (the slot's, with the descriptor's
 // swizzle when the entry is another descriptor at the same storage). NULL when the slot names no texture.
 static Tex *slot_resolve(TexSlot *s, view_t *view, int *has_view) {
@@ -1591,16 +1775,41 @@ static Tex *slot_resolve(TexSlot *s, view_t *view, int *has_view) {
     Tex *e = nvn_hm_get(&by_key, &k);
     if (!e || e->released) {   // MNG hle_nvn.c: a finalized slot follows the live texture at its storage
         // Prefer the live entry that differs from the slot descriptor only in its swizzle: transient render targets
-        // share storage, and the newest one at the address is usually another size. The map screen samples its
-        // 2250x1080 map target through an (R,G,B,1) descriptor and followed a 960x60 target at the same address.
-        Tex *own = e, *any = NULL;
+        // share storage, and the newest one at the address is usually another size or format.
+        // With synchronous nvnTextureFinalize, a transient render target can already be marked released while the
+        // same submission still samples it (e.g. inventory background rgb10a2 sampled through (R,G,B,1) while an
+        // unrelated r8 target is live at the same pool address -> red flash, or r32f/rg8 post buffers substituted
+        // by r16f). Preserve a released same_but_swizzle entry (`rel_sbs`) and never redirect a GPU-rendered or
+        // non-mirrored target to an incompatible format or size.
+        Tex *own = e, *rel_sbs = NULL, *compat = NULL, *any = NULL;
         e = NULL;
+        TexVkFormat want_f;
+        int want_f_ok = own ? (want_f = own->f, 1) : tex_vk_format(s->t.d.format, &want_f);
+        int want_ds = want_f_ok && (want_f.depth || want_f.stencil);
         for (Tex *p = nvn_hm_get(&by_addr, &k.addr); p; p = p->next_at) {
-            if (p->released) continue;
-            if (!any) any = p;
+            if (p->released) {
+                if (same_but_swizzle(&p->key, &k) && (!rel_sbs || p->wr_seq > rel_sbs->wr_seq)) rel_sbs = p;
+                continue;
+            }
             if (same_but_swizzle(&p->key, &k)) { e = p; break; }
+            int p_ds = p->f.depth || p->f.stencil;
+            if (want_f_ok && p_ds != want_ds) continue;
+            if (slot_alias_compatible(&s->t, &want_f, want_f_ok, p)) {
+                if (!compat || p->wr_seq > compat->wr_seq) compat = p;
+            }
+            if (!any || p->wr_seq > any->wr_seq) any = p;
         }
-        if (!e) e = any ? any : own;
+        if (!e) {
+            Tex *best_own = own ? own : rel_sbs;
+            if (best_own && best_own->wr_seq) {
+                if (compat && compat->wr_seq > best_own->wr_seq) e = compat;
+                else e = best_own;
+            } else if (!tex_mirrored(&s->t)) {
+                e = compat ? compat : best_own;
+            } else {
+                e = compat ? compat : (any ? any : best_own);
+            }
+        }
     }
     if (!e) e = s->t.mem ? entry_of(&s->t) : NULL;
     // A followed texture is another descriptor at the same storage: its image holds the content, but sampling takes the
@@ -1922,6 +2131,54 @@ static int image_texels(Tex *e, const Region *g, const NVNcopyRegion *r, uint8_t
     VkCtx *c = vk_ctx();
     VkImageAspectFlags aspect;
     if (!write) {
+        if (e->host_copy && c->has_host_image_copy_src && c->copy_image_to_memory && !e->f.astc_bw && !e->f.expand_rgb &&
+            e->pub.aspect == VK_IMAGE_ASPECT_COLOR_BIT && !e->bound_to && e->uploaded && g->level < e->pub.levels &&
+            g->bw == 1 && g->bh == 1 && g->wb == (size_t)(uint32_t)r->width * (size_t)g->bpb &&
+            (e->wr_fence > 0 ? e->wr_fence <= vk_sync_fence_done() : e->host_inited)) {
+            uint32_t w = (uint32_t)r->width, h = (uint32_t)r->height;
+            size_t slice = g->wb * g->hb;
+            uint8_t *cpu_buf = malloc(slice * (size_t)g->nz ? slice * (size_t)g->nz : 1);
+            VkImageToMemoryCopy *hr = calloc((size_t)g->nz, sizeof *hr);
+            if (cpu_buf && hr) {
+                for (int z = 0; z < g->nz; z++) {
+                    hr[z] = (VkImageToMemoryCopy){
+                        .sType = VK_STRUCTURE_TYPE_IMAGE_TO_MEMORY_COPY,
+                        .pHostPointer = cpu_buf + slice * (size_t)z,
+                        .memoryRowLength = 0,
+                        .memoryImageHeight = 0,
+                        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, g->level,
+                                             g->is3d ? 0 : g->layer0 + (uint32_t)r->zoffset + (uint32_t)z, 1},
+                        .imageOffset = {r->xoffset, r->yoffset, g->is3d ? r->zoffset + z : 0},
+                        .imageExtent = {w, h, 1},
+                    };
+                }
+                VkCopyImageToMemoryInfo hi = {
+                    .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_MEMORY_INFO,
+                    .srcImage = e->pub.image,
+                    .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                    .regionCount = (uint32_t)g->nz,
+                    .pRegions = hr,
+                };
+                if (c->copy_image_to_memory(c->device, &hi) == VK_SUCCESS) {
+                    for (int z = 0; z < g->nz; z++) {
+                        const uint8_t *s = cpu_buf + slice * (size_t)z;
+                        uint8_t *m = mem + (size_t)z * g->img;
+                        for (size_t y = 0; y < g->hb; y++) memcpy(m + y * g->row, s + y * g->wb, g->wb);
+                    }
+                    static uint64_t hic_rb_n, hic_rb_bytes;
+                    uint64_t cnt = __atomic_add_fetch(&hic_rb_n, 1, __ATOMIC_RELAXED);
+                    uint64_t totb = __atomic_add_fetch(&hic_rb_bytes, slice * (size_t)g->nz, __ATOMIC_RELAXED);
+                    if (cnt == 1 || cnt == 100 || cnt == 500 || cnt % 2000 == 0)
+                        rt_log("vk14: host_image_copy direct readbacks=%llu (%.2f MiB, zero staging/submit)",
+                               (unsigned long long)cnt, totb / 1048576.0);
+                    free(hr);
+                    free(cpu_buf);
+                    return 1;
+                }
+            }
+            free(hr);
+            free(cpu_buf);
+        }
         TexRead t;
         if (!texels_read_record(e, g, r, &t)) return 0;
         vk_upload_flush(1);
@@ -2116,11 +2373,168 @@ typedef struct {
     TexRead t;
 } WbPart;
 
+static uint8_t *rb_ensure(Tex *e, size_t need) {
+    if (!need) need = 16;
+    if (e->rb_buf && e->rb_map && e->rb_size >= need && e->rb_fence <= vk_sync_fence_done()) return e->rb_map;
+    if (e->rb_buf) {
+        vk_defer_buffer_at(e->rb_buf, e->rb_alloc, e->rb_fence);
+        e->rb_buf = VK_NULL_HANDLE;
+        e->rb_alloc = NULL;
+        e->rb_map = NULL;
+        e->rb_size = 0;
+        e->rb_fence = 0;
+    }
+    VkBuffer b = VK_NULL_HANDLE;
+    VmaAllocation a = NULL;
+    uint8_t *m = vk_staging(need, &b, &a);
+    e->rb_buf = b;
+    e->rb_alloc = a;
+    e->rb_map = m;
+    e->rb_size = need;
+    e->rb_fence = 0;
+    return m;
+}
+
+// Compute tight 16-byte-aligned packed buffer offsets for every (level, layer) of e; returns total bytes or 0 if unsupported.
+static size_t rb_plan_regions(Tex *e, VkBufferImageCopy *out_rg, int cap, int *out_n) {
+    VkImageAspectFlags aspect;
+    if (!e->pub.image || e->f.astc_bw || !read_aspect(e, &aspect)) return 0;
+    const nvn_texdesc *d = &e->t.d;
+    int linear = nvn_tex_is_linear(d), is3d = d->target == NVN_TEXTURE_TARGET_3D;
+    uint32_t levels = linear ? 1 : e->pub.levels, layers = linear || is3d ? 1 : e->pub.layers;
+    size_t off = 0;
+    int nrg = 0;
+    for (uint32_t lv = 0; lv < levels; lv++) {
+        if (lv >= e->pub.levels) break;
+        for (uint32_t ly = 0; ly < layers; ly++) {
+            view_t vw = {.set_levels = 1, .set_layers = 1, .base_level = (uint8_t)lv, .min_layer = (uint16_t)ly};
+            NVNcopyRegion r = {.width = (int)mip(d->width, lv),
+                               .height = d->target == 0 || d->target == 3 ? 1 : (int)mip(d->height, lv),
+                               .depth = is3d ? (int)mip(d->depth, lv) : 1};
+            Region g;
+            if (!region_of(&e->t, &vw, &r, 0, 0, &g)) continue;
+            size_t ib = e->f.expand_rgb ? (size_t)g.bpb / 3 * 4 : 0;
+            size_t slice = ib ? (size_t)(uint32_t)r.width * (uint32_t)r.height * ib : g.wb * g.hb;
+            off = (off + 15ull) & ~15ull;
+            for (int z = 0; z < g.nz; z++) {
+                if (out_rg && nrg < cap) {
+                    out_rg[nrg] = (VkBufferImageCopy){
+                        .bufferOffset = off + slice * (size_t)z,
+                        .imageSubresource = {aspect, g.level, g.is3d ? 0 : g.layer0 + (uint32_t)r.zoffset + (uint32_t)z, 1},
+                        .imageOffset = {r.xoffset, r.yoffset, g.is3d ? r.zoffset + z : 0},
+                        .imageExtent = {(uint32_t)r.width, (uint32_t)r.height, 1},
+                    };
+                }
+                nrg++;
+            }
+            off += slice * (size_t)g.nz;
+        }
+    }
+    if (out_n) *out_n = nrg;
+    return nrg ? off : 0;
+}
+
+// Piggyback host-cached readback copies for dirty small mirrored targets onto the end of submission `fence`'s own
+// command buffer so vk_texture_write_back_small() completes in microseconds with zero extra GPU round-trips.
+int vk_texture_record_small_readbacks(VkCommandBuffer cb, uint64_t fence) {
+    if (!fence || !__atomic_load_n(&small_pending, __ATOMIC_ACQUIRE)) return 0;
+    lock();
+    wb_cfg_init();
+    int recorded = 0, pre_barrier = 0;
+    VkBufferImageCopy rg_stk[64];
+    for (int i = 0; i < nowned; i++) {
+        Tex *e = owned[i];
+        if (!e->gpu_dirty || e->gpu_fence != fence || !wb_wanted(e)) continue;
+        int nrg = 0;
+        size_t total = rb_plan_regions(e, NULL, 0, &nrg);
+        if (!total || !nrg) continue;
+        VkBufferImageCopy *rg = nrg <= 64 ? rg_stk : malloc(sizeof *rg * (size_t)nrg);
+        if (!rg) rt_fatal("vk: out of memory for piggybacked texture readback");
+        rb_plan_regions(e, rg, nrg, &nrg);
+        if (!rb_ensure(e, total)) {
+            if (rg != rg_stk) free(rg);
+            continue;
+        }
+        if (!pre_barrier) {
+            barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+            pre_barrier = 1;
+        }
+        vkCmdCopyImageToBuffer(cb, e->pub.image, VK_IMAGE_LAYOUT_GENERAL, e->rb_buf, (uint32_t)nrg, rg);
+        e->rb_fence = fence;
+        recorded++;
+        if (rg != rg_stk) free(rg);
+    }
+    if (pre_barrier)
+        barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+    unlock();
+    return recorded;
+}
+
+static void write_back_from_rb(Tex *e) {
+    VkCtx *c = vk_ctx();
+    vmaInvalidateAllocation(c->vma, e->rb_alloc, 0, VK_WHOLE_SIZE);
+    const nvn_texdesc *d = &e->t.d;
+    int linear = nvn_tex_is_linear(d), is3d = d->target == NVN_TEXTURE_TARGET_3D;
+    uint32_t levels = linear ? 1 : e->pub.levels, layers = linear || is3d ? 1 : e->pub.layers;
+    size_t off = 0;
+    uint8_t *tmp = NULL;
+    size_t tmp_cap = 0;
+    for (uint32_t lv = 0; lv < levels; lv++) {
+        if (lv >= e->pub.levels) break;
+        for (uint32_t ly = 0; ly < layers; ly++) {
+            view_t vw = {.set_levels = 1, .set_layers = 1, .base_level = (uint8_t)lv, .min_layer = (uint16_t)ly};
+            NVNcopyRegion r = {.width = (int)mip(d->width, lv),
+                               .height = d->target == 0 || d->target == 3 ? 1 : (int)mip(d->height, lv),
+                               .depth = is3d ? (int)mip(d->depth, lv) : 1};
+            Region g;
+            if (!region_of(&e->t, &vw, &r, 0, 0, &g)) continue;
+            size_t ib = e->f.expand_rgb ? (size_t)g.bpb / 3 * 4 : 0;
+            size_t slice = ib ? (size_t)(uint32_t)r.width * (uint32_t)r.height * ib : g.wb * g.hb;
+            off = (off + 15ull) & ~15ull;
+            if (ib) {
+                size_t need = g.img * (size_t)g.nz;
+                if (need > tmp_cap) {
+                    free(tmp);
+                    tmp = malloc(need);
+                    if (!tmp) rt_fatal("vk: out of memory for RGB texture write-back");
+                    tmp_cap = need;
+                }
+                for (int z = 0; z < g.nz; z++) {
+                    const uint8_t *s = e->rb_map + off + slice * (size_t)z;
+                    uint8_t *m = tmp + (size_t)z * g.img;
+                    for (size_t y = 0; y < g.hb; y++)
+                        shrink_rgb(d->format, s + y * (uint32_t)r.width * ib, m + y * g.row, (uint32_t)r.width);
+                }
+                storage_texels(&e->t, &g, &r, tmp, 1);
+            } else {
+                storage_texels(&e->t, &g, &r, e->rb_map + off, 1);
+            }
+            off += slice * (size_t)g.nz;
+        }
+    }
+    free(tmp);
+}
+
 static void write_back_n(Tex **v, int n) {
-    int np = 0, cap = 0;
+    if (!n) return;
+    uint64_t t0 = kern_now_ns();
+    uint64_t done_f = vk_sync_fence_done();
+    uint8_t fast_stk[64];
+    uint8_t *fast = n <= 64 ? fast_stk : calloc((size_t)n, 1);
+    if (!fast) rt_fatal("vk: out of memory for a texture write-back");
+    int np = 0, cap = 0, n_async = 0, n_sync = 0;
     WbPart *p = NULL;
     for (int i = 0; i < n; i++) {
         Tex *e = v[i];
+        if (e->rb_buf && e->rb_map && e->rb_fence && e->rb_fence == e->gpu_fence &&
+            e->wr_fence <= e->rb_fence && e->rb_fence <= done_f && !e->f.astc_bw) {
+            fast[i] = 1;
+            n_async++;
+            continue;
+        }
+        fast[i] = 0;
+        n_sync++;
         const nvn_texdesc *d = &e->t.d;
         int linear = nvn_tex_is_linear(d), is3d = d->target == NVN_TEXTURE_TARGET_3D;
         uint32_t levels = linear ? 1 : e->pub.levels, layers = linear || is3d ? 1 : e->pub.layers;
@@ -2140,21 +2554,40 @@ static void write_back_n(Tex **v, int n) {
             }
     }
     if (np) vk_upload_flush(1);
-    for (int i = 0; i < np; i++) {
-        WbPart *q = &p[i];
-        uint8_t *buf = malloc(q->g.img * (size_t)q->g.nz);
-        if (!buf) rt_fatal("vk: out of memory for a texture write-back");
-        texels_read_take(q->e, &q->g, &q->t, buf);
-        storage_texels(&q->e->t, &q->g, &q->r, buf, 1);
-        free(buf);
+    int pi = 0;
+    for (int i = 0; i < n; i++) {
+        if (fast[i]) {
+            write_back_from_rb(v[i]);
+        } else {
+            while (pi < np && p[pi].e == v[i]) {
+                WbPart *q = &p[pi++];
+                uint8_t *buf = malloc(q->g.img * (size_t)q->g.nz);
+                if (!buf) rt_fatal("vk: out of memory for a texture write-back");
+                texels_read_take(q->e, &q->g, &q->t, buf);
+                storage_texels(&q->e->t, &q->g, &q->r, buf, 1);
+                free(buf);
+            }
+        }
     }
     free(p);
+    if (fast != fast_stk) free(fast);
     for (int i = 0; i < n; i++) {
         v[i]->gpu_dirty = 0;
         uint32_t now;   // these storage writes hold the image's own content: merge_cpu_levels has nothing to take from them
         vk_mem_changed(v[i]->pub.addr, v[i]->t.L.size, v[i]->gpu_gen, &now);
         v[i]->merge_gen = now;
     }
+    uint64_t dt = kern_now_ns() - t0;
+    static uint64_t wb_calls, wb_async_tot, wb_sync_tot, wb_ns_tot, wb_ns_max;
+    wb_calls++;
+    wb_async_tot += (uint64_t)n_async;
+    wb_sync_tot += (uint64_t)n_sync;
+    wb_ns_tot += dt;
+    if (dt > wb_ns_max) wb_ns_max = dt;
+    if (wb_calls == 1 || wb_calls == 64 || wb_calls == 256 || wb_calls % 2048 == 0)
+        rt_log("vk: wb_small telemetry: calls=%llu async=%llu sync=%llu avg=%.3f ms max=%.3f ms",
+               (unsigned long long)wb_calls, (unsigned long long)wb_async_tot, (unsigned long long)wb_sync_tot,
+               wb_calls ? (wb_ns_tot / 1e6) / (double)wb_calls : 0.0, wb_ns_max / 1e6);
 }
 
 // Mirrored textures overlapping [addr, addr+size) that the GPU wrote since their last write-back.
@@ -2179,6 +2612,7 @@ void vk_texture_storage_bound_locked(const VkTexImage *img, int written) {
     uint64_t f = vk_exec_recording_fence();
     if (f > e->wr_fence) e->wr_fence = f;
     if (!written) return;
+    e->wr_seq = ++tex_wr_seq;
     e->pub.gpu_owned = 1;
     e->gpu_levels = ~0u;
     if (e->pub.mirrored) {

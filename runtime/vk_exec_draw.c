@@ -911,14 +911,43 @@ VkImageView vk_exec_target_view(const VkTexImage *img, VkFormat format, VkImageV
     if (!view) {
         VkImageViewCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img->image,
                                     .viewType = type, .format = format, .subresourceRange = {aspect, level, 1, base, layers}};
+        int is_ds = (aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
+        VkImageUsageFlags att_use = is_ds ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        VkImageUsageFlags safe_use = (img->usage & ~VK_IMAGE_USAGE_STORAGE_BIT) | att_use;
         VkImageViewUsageCreateInfo use = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
-                                          .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
-        if (blocks) ci.pNext = &use;   // not the BC image's sampling and transfer usages
-        // Attachment views never use storage and sRGB images carry mutable storage usage from vk_texture.c create_tex.
-        else if (img->usage & VK_IMAGE_USAGE_STORAGE_BIT)
-            use.usage = img->usage & ~VK_IMAGE_USAGE_STORAGE_BIT, ci.pNext = &use;
-        if (vkCreateImageView(vk_ctx()->device, &ci, NULL, &view) != VK_SUCCESS)
-            rt_fatal("vk: render target view (format %d) could not be created", (int)format);
+                                          .usage = (blocks || format != img->format) ? att_use : safe_use};
+        // Strip STORAGE_BIT while preserving SAMPLED_BIT on same-format views (shared with vk_dlaa / DLSS / XeSS);
+        // restrict to strict attachment-only usage for block views, format reinterpretation, or on creation retry.
+        if (blocks || format != img->format || (img->usage & VK_IMAGE_USAGE_STORAGE_BIT)) ci.pNext = &use;
+        VkResult vr = vkCreateImageView(vk_ctx()->device, &ci, NULL, &view);
+        if (vr != VK_SUCCESS && (!ci.pNext || use.usage != att_use)) {
+            use.usage = att_use;
+            ci.pNext = &use;
+            vr = vkCreateImageView(vk_ctx()->device, &ci, NULL, &view);
+        }
+        if (vr == VK_ERROR_OUT_OF_DEVICE_MEMORY || vr == VK_ERROR_OUT_OF_HOST_MEMORY) {
+            int freed = vk_texture_evict_oom_locked();
+            vr = vkCreateImageView(vk_ctx()->device, &ci, NULL, &view);
+            if (vr == VK_SUCCESS) {
+                static int logged_oom;
+                if (logged_oom++ < 8)
+                    rt_log("vk: recovered render target view (format %d) after evicting %d released textures",
+                           (int)format, freed);
+            }
+        }
+        if (vr != VK_SUCCESS && format != img->format) {
+            ci.format = img->format;
+            vr = vkCreateImageView(vk_ctx()->device, &ci, NULL, &view);
+        }
+        if (vr != VK_SUCCESS) {
+            static int logged_fail;
+            if (logged_fail++ < 16)
+                rt_log("vk: render target view failed (rc=%d, fmt=%d img_fmt=%d usage=%#x type=%d asp=%#x L%u/%u lay=%u+%u/%u): skipping attachment",
+                       (int)vr, (int)format, (int)img->format, (unsigned)img->usage, (int)type, (unsigned)aspect,
+                       level, img->levels, base, layers, img->layers);
+            vk_texture_unlock();
+            return VK_NULL_HANDLE;
+        }
         ViewNode *n = malloc(sizeof *n);
         if (!n) rt_fatal("vk: out of memory");
         *n = (ViewNode){nvn_hm_get(&views_by_image, &img->image), k, view};
@@ -3539,7 +3568,9 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
         wait_ms = (uint32_t)(oneshot_left_ns / 1000000);
         if (wait_ms > ONESHOT_WAIT_MS) wait_ms = ONESHOT_WAIT_MS;
         if (wait_ms) ot0 = kern_now_ns();
-    } else if (skip < 2 && count <= 6 && (uint64_t)sc.extent.width * sc.extent.height * 2 >= (uint64_t)ex->pass_w * ex->pass_h) {
+    } else if (skip < 2 &&
+               ((count <= 6 && (uint64_t)sc.extent.width * sc.extent.height * 2 >= (uint64_t)ex->pass_w * ex->pass_h) ||
+                (!ex->pass_ncolor && ex->depth.image && !vk_exec_targets_recent(ex, 0)))) {
         uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
         if (f != wait_frame) wait_frame = f, wait_left_ns = 50000000;
         wait_ms = (uint32_t)(wait_left_ns / 1000000);
@@ -3779,7 +3810,7 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
         bind_index(ex, ix, sizeof *ix * (n + 1), VK_INDEX_TYPE_UINT32);
         free(ix);
         draw_count = n + 1;
-    } else if (d->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE) {   // no uint8 index type here: widen (host-readable backing only)
+    } else if (d->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE && !vk_ctx()->has_index_type_uint8) {   // no uint8 index type here: widen (host-readable backing only)
         if (sp.alloc) return warn_once(W_INDEX, "byte indices in device-local memory: draw skipped");
         vk_mem_count(sp.cls, VK_MUSE_CPU_READ, bytes);
         vk_mem_count(VK_MCLS_SCRATCH, VK_MUSE_IB, 2 * bytes);
@@ -3795,7 +3826,9 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
         return warn_once(W_INDEX, "index buffer %#llx is not aligned to its index size: draw skipped", (unsigned long long)d->ibuf);
     } else {
         VK_MEM_USE(sp);
-        vkCmdBindIndexBuffer(ex->cb, sp.buffer, sp.offset, d->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+        VkIndexType it = d->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE ? VK_INDEX_TYPE_UINT8
+                       : d->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+        vkCmdBindIndexBuffer(ex->cb, sp.buffer, sp.offset, it);
         ex->recorded++;
         vk_mem_count(sp.cls, VK_MUSE_IB, bytes);
         VK_MEM_BOUND(sp);
