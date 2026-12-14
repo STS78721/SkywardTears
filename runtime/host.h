@@ -281,10 +281,8 @@ void res_live_snapshot(unsigned win_sz[2], unsigned crop_sz[2], unsigned out_tgt
 void ff_get_target_resolutions(uint32_t *canvas_w, uint32_t *canvas_h, uint32_t *scene_w, uint32_t *scene_h);
 int res_mtf_lines(void);                                   // NS2_RESOLUTION: MTF frame lines, 0 = the game's own
 int res_preset_scale_pct(const char *preset);              // AAA Quality Preset render scale % (33..100)
-int res_preset_to_lines(const char *preset);               // Switch 2 resolution tier lines (1080/1440/2160) for preset
-int res_upscaler_preset_lines(void);                       // Tier lines derived from NS2_UPSCALER_PRESET
 void res_totkns2_output_size(uint32_t *w, uint32_t *h);    // Switch 2 TotK native output canvas WxH (1080p/1440p/4K)
-float res_totkns2_live_scene_scale(void);                  // Live 3D scene scale (0.333..1.0) from active Quality preset
+float res_totkns2_live_scene_scale(void);                  // Live 3D scene scale (0.333..1.0) from NS2_RENDER_SCALE / temporal preset
 void res_mtf_size(uint32_t *w, uint32_t *h);               // chosen internal WxH, or 0,0 when original
 void res_mtf_target(uint32_t *w, uint32_t *h);             // active supersample target (0,0 = none)
 void res_mtf_base(uint32_t *w, uint32_t *h);               // setter's base frame before supersample

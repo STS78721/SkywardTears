@@ -386,15 +386,15 @@ void res_display_size(unsigned out[2]) {
         }
         return;
     }
+    if (game_profile_has(GAME_QUIRK_SCALE_RES_TIER)) {
+        uint32_t tw = 0, th = 0;
+        res_totkns2_output_size(&tw, &th);
+        out[0] = tw;
+        out[1] = th;
+        return;
+    }
     uint32_t tw = 0, th = 0;
     res_mtf_size(&tw, &th);
-    if (!tw && !th && game_profile_has(GAME_QUIRK_SCALE_RES_TIER)) {
-        int pl = res_upscaler_preset_lines();
-        if (pl > 0) {
-            th = (uint32_t)pl & ~1u;
-            tw = ((uint32_t)pl * 16u / 9u) & ~1u;
-        }
-    }
     if (tw && th) {
         out[0] = tw;
         out[1] = th;
@@ -517,28 +517,19 @@ static int mtf_latch_boot_lines(void) {
     return lines;
 }
 
+static int is_temporal_upscaler(const char *up) {
+    return up && (!strcmp(up, "dlss") || !strcmp(up, "fsr4") || !strcmp(up, "fsr3") || !strcmp(up, "xess"));
+}
+
 int res_preset_scale_pct(const char *preset) {
     if (!preset || !*preset) return 67;
     if (!strcmp(preset, "native")) return 100;
     if (!strcmp(preset, "ultra_quality")) return 77;
     if (!strcmp(preset, "quality")) return 67;
-    if (!strcmp(preset, "balanced")) return 58;
+    if (!strcmp(preset, "balanced")) return 59;
     if (!strcmp(preset, "performance")) return 50;
     if (!strcmp(preset, "ultra_performance")) return 33;
     return 67;
-}
-
-int res_preset_to_lines(const char *preset) {
-    if (!preset || !*preset) return 2160;
-    if (!strcmp(preset, "performance") || !strcmp(preset, "ultra_performance")) return 1080;
-    if (!strcmp(preset, "balanced")) return 1440;
-    return 2160; // native / ultra_quality / quality -> Switch 2 Tier 0 (3840x2160 canvas, 2560x1440 3D scene)
-}
-
-int res_upscaler_preset_lines(void) {
-    const char *up = cfg_value("NS2_UPSCALER");
-    if (up && (!strcmp(up, "off") || !strcmp(up, "bilinear"))) return 2160;
-    return res_preset_to_lines(cfg_value("NS2_UPSCALER_PRESET"));
 }
 
 // ---- Switch 2 TotK Native Output Canvas (1080p/1440p/4K) + Live 3D Scene Resolution Scale Hooks
@@ -570,34 +561,29 @@ void res_totkns2_output_size(uint32_t *w, uint32_t *h) {
 }
 
 float res_totkns2_live_scene_scale(void) {
-    const char *up = cfg_value("NS2_UPSCALER");
     float sc = 1.0f;
-    if (!up || !strcmp(up, "off") || !strcmp(up, "bilinear")) {
-        sc = 1.0f;
-    } else if (!strcmp(up, "xess")) {
-        const char *xq = cfg_value("NS2_XESS_QUALITY");
-        if (!xq || !strcmp(xq, "ultra_quality")) sc = 2.0f / 3.0f;
-        else if (!strcmp(xq, "aa")) sc = 1.0f;
-        else if (!strcmp(xq, "ultra_quality_plus")) sc = 0.77f;
-        else if (!strcmp(xq, "quality")) sc = 0.59f;
-        else if (!strcmp(xq, "balanced")) sc = 0.50f;
-        else if (!strcmp(xq, "performance")) sc = 0.43f;
-        else if (!strcmp(xq, "ultra_performance")) sc = 1.0f / 3.0f;
-        else sc = 2.0f / 3.0f;
-    } else {
+    const char *up = cfg_value("NS2_UPSCALER");
+    if (is_temporal_upscaler(up)) {
+        // Temporal upscalers (DLSS, FSR 4, FSR 3.1, XeSS 2) drive internal 3D render scale automatically from
+        // NS2_UPSCALER_PRESET (Quality preset) so there is never a duplicate/conflicting 3D render scale override.
         const char *p = cfg_value("NS2_UPSCALER_PRESET");
-        if (!p || !strcmp(p, "quality")) sc = 2.0f / 3.0f;
+        if (!p || !*p || !strcmp(p, "quality")) sc = 2.0f / 3.0f;
         else if (!strcmp(p, "native")) sc = 1.0f;
-        else if (!strcmp(p, "ultra_quality")) sc = 0.77f;
-        else if (!strcmp(p, "balanced")) sc = 0.58f;
-        else if (!strcmp(p, "performance")) sc = 0.50f;
+        else if (!strcmp(p, "ultra_quality")) sc = 1.0f / 1.3f;
+        else if (!strcmp(p, "balanced")) sc = 10.0f / 17.0f;
+        else if (!strcmp(p, "performance")) sc = 0.5f;
         else if (!strcmp(p, "ultra_performance")) sc = 1.0f / 3.0f;
         else sc = 2.0f / 3.0f;
+    } else {
+        // Spatial / off modes (fsr, nis, mako, bilinear, off) always render 3D at 100% of NS2_RESOLUTION.
+        sc = 1.0f;
     }
     uint32_t ow = 2560, oh = 1440;
     res_totkns2_output_size(&ow, &oh);
     float min_sc = ow ? (640.0f / (float)ow) : 0.333334f;
     if (sc < min_sc) sc = min_sc;
+    // Switch 2 TotK allocates fixed ow x oh scene render targets (f_70006bb348 stores ow at x19+0xe10 and
+    // f_70006b8580's caller scales within that backing target via x19+0xe1c = sc), so clamp safely to 1.0f.
     if (sc > 1.0f) sc = 1.0f;
     return sc;
 }

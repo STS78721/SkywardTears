@@ -93,17 +93,17 @@ static const char *const text_en[UI_TEXT_COUNT] = {
                                 "the HUD to the screen's corners; a taller one (16:10, Steam Deck) moves it to the top "
                                 "and bottom edges.",
     [UI_MENU_RENDER_SCALE] = "3D render scale",
-    [UI_MENU_RENDER_SCALE_DESC] = "Size of the 3D scene relative to the game resolution; the game's FSR scales it to "
-                                  "that size. Above 100 % smooths jagged edges (supersampling) at a high GPU cost.",
-    [UI_MENU_RENDER_SCALE_GAME] = "Game (83 %)",
+    [UI_MENU_RENDER_SCALE_DESC] = "Manual override for the 3D scene render scale relative to Output resolution (live, no restart). "
+                                  "Auto follows the temporal upscaler Quality preset or renders 100% native when using a spatial scaler.",
+    [UI_MENU_RENDER_SCALE_GAME] = "Auto (Preset / Native)",
     [UI_MENU_UPSCALER] = "Upscaler",
     [UI_MENU_UPSCALER_DESC] = "Spatial or AI upscaling applied to the game picture. AMD FSR 1.0 sharpens and scales on any GPU; NVIDIA DLSS / DLAA and Intel XeSS use their respective runtime DLLs when present.",
     [UI_MENU_UPSCALER_FSR] = "AMD FSR 1.0", [UI_MENU_UPSCALER_FSR3] = "AMD FSR 3.1",
     [UI_MENU_UPSCALER_FSR3_DESC] = "AMD FidelityFX Super Resolution 3.1 with decoupled temporal upscaling and frame pacing.",
     [UI_MENU_UPSCALER_BILINEAR] = "Bilinear",
     [UI_MENU_UPSCALE_PRESET] = "Quality preset",
-    [UI_MENU_UPSCALE_PRESET_DESC] = "Live 3D render scale upscaled to Output resolution (no restart): "
-                                    "DLAA / Native 100%, Quality 67% (1440p->4K), Balanced 58%, Performance 50% (1080p->4K), Ultra Performance 33%.",
+    [UI_MENU_UPSCALE_PRESET_DESC] = "Live 3D render scale upscaled to Output resolution for temporal upscalers (no restart): "
+                                    "Native / DLAA 100%, Ultra Quality 77%, Quality 67% (1440p->4K), Balanced 59%, Performance 50% (1080p->4K), Ultra Performance 33%.",
     [UI_MENU_FG_MODE] = "Frame Generation",
     [UI_MENU_FG_MODE_DESC] = "Multiplies display smoothness using AMD Native Vulkan FSR Frame Generation (4.0/3.1), Intel XeSS-FG (DX12 Interop), NVIDIA DLSS Frame Gen, or GPU optical-flow interpolation with static HUD protection.",
     [UI_MENU_FG_MULT] = "Frame Gen multiplier",

@@ -37,7 +37,7 @@ static const char *const known[] = {
     "BIND_PLUS", "BIND_R", "BIND_RCLICK", "BIND_RIGHT", "BIND_RSTICK_DOWN", "BIND_RSTICK_LEFT", "BIND_RSTICK_RIGHT", "BIND_RSTICK_UP",
     "BIND_SKIP", "BIND_STATS", "BIND_UP", "BIND_X", "BIND_Y",
     "BIND_ZL", "BIND_ZR", "BLOCK_VIEWS_3D", "CLOTH_REALTIME", "COLOR_BRIGHTNESS", "COLOR_CONTRAST", "COLOR_GAMMA", "COLOR_PRESET", "COLOR_SATURATION", "CORE_DIAG", "CRIT", "CRIT_OUT", "DESC_TEMPLATE", "DEVICE_PROFILE",
-    "DRAW_BISECT", "DUALSENSE", "DUALSENSE_AUDIO", "DUALSENSE_AUDIO_MODE", "DUALSENSE_HAPTICS", "DUALSENSE_TRIGGERS", "DUALSENSE_TRIGGER_STRENGTH", "DUALSENSE_VOL",
+    "DRAW_BISECT", "DUALSENSE", "DUALSENSE_AUDIO", "DUALSENSE_AUDIO_MODE", "DUALSENSE_HAPTICS", "DUALSENSE_TRIGGERS", "DUALSENSE_TRIGGER_STRENGTH", "DUALSENSE_VOL", "DWM_SAFE_FULLSCREEN",
     "DUMP", "DUMP_BUF", "DUMP_DIR", "DUMP_LOG", "DUMP_SKIP_RUNS", "DUMP_TEX", "DUMP_UBO",
     "EXEFS", "EXPERIMENTAL_GEOMETRY", "FEEDBACK", "FIX_C0", "FIX_INDIRECT_RESET", "FIX_VS_FAULT", "FIX_ZERO", "FLIGHT", "FLIGHT_AT", "FLIGHT_DIR", "FLIGHT_FRAMES", "FLIGHT_SPIKE_MS",
     "FLIGHT_THUMBS", "FMZ", "FMZ_SEL", "FOV", "FOV_PATCH", "FPS60", "FPS_LIMIT", "FRAME_GEN", "FREEZE_IDLE", "FREE_CORES", "FULLSCREEN", "GATHER_BIAS", "GEOMETRY_CONTEXT", "GEOMETRY_CONTEXT_ORIGIN", "GPL", "GPL_DRAW_BUILD", "GPU",
@@ -78,8 +78,8 @@ static const char *const known[] = {
 static const struct { const char *key, *section; } sections[] = {
     {"FPS_LIMIT", "frame rate"}, {"FPS60", "frame rate"},
     {"REALTIME", "frame rate"}, {"CLOTH_REALTIME", "frame rate"}, {"HIGHFPS_FIX", "frame rate"},
-    {"FULLSCREEN", "display"}, {"WINDOW_SIZE", "display"}, {"PERF_OVERLAY", "display"}, {"VK_PRESENT", "display"},
-    {"GPU_INDEX", "display"}, {"OUTPUT_RES", "display"}, {"RENDER_SCALE", "display"},
+    {"FULLSCREEN", "display"}, {"DWM_SAFE_FULLSCREEN", "display"}, {"WINDOW_SIZE", "display"}, {"PERF_OVERLAY", "display"}, {"VK_PRESENT", "display"},
+    {"GPU_INDEX", "display"}, {"OUTPUT_RES", "display"}, {"RENDER_SCALE", "graphics"},
     {"RESOLUTION", "graphics"}, {"ANISO", "graphics"}, {"SHADOW_SCALE", "graphics"}, {"UPSCALER", "display"},
     {"UPSCALER_PRESET", "display"}, {"REFLEX", "display"},
     {"LOW_LATENCY", "display"}, {"FRAME_GEN", "display"}, {"XESS_PRESET", "display"},
@@ -151,10 +151,10 @@ static const struct { const char *key, *section; } sections[] = {
 #define RESTART 0
 static const CfgMeta metas[] = {
     // Screen
-    {"FULLSCREEN", "0", "0|1", LIVE}, {"WINDOW_SIZE", "1920x1080", NULL, LIVE},
+    {"FULLSCREEN", "0", "0|1|2", LIVE}, {"DWM_SAFE_FULLSCREEN", "auto", "auto|0|1", LIVE}, {"WINDOW_SIZE", "1920x1080", NULL, LIVE},
     {"VK_PRESENT", "fifo", "mailbox|fifo|immediate", LIVE}, {"GPU_INDEX", "", NULL, RESTART},
     {"PERF_OVERLAY", "off", "off|fps|full", LIVE},
-    {"OUTPUT_RES", "1920x1080", NULL, LIVE}, {"RENDER_SCALE", "game", "game|33|50|58|67|75|100|125|150|200", LIVE},
+    {"OUTPUT_RES", "1920x1080", NULL, LIVE}, {"RENDER_SCALE", "game", "game|33|50|58|67|75|85|100", LIVE},
     {"RESOLUTION", "original", "original|720|900|1080|1440|2160", RESTART},
     {"ANISO", "16", "game|2|4|8|16", RESTART},
     {"SHADOW_SCALE", "1", "1|2|3|4", RESTART},

@@ -90,9 +90,14 @@ void gfx_window_closed(void) {
     plat_exit(0);
 }
 
-// DKB_FULLSCREEN=1: borderless window over the monitor. DKB_WINDOW_SIZE=<w>x<h>: client area of the window (the
-// swapchain follows the window; the game image is scaled to it).
-int gfx_cfg_fullscreen(void) { return cfg_bool("DKB_FULLSCREEN"); }
+// DKB_FULLSCREEN: 0 = Windowed, 1 = Fullscreen (DirectFlip-eligible), 2 = Borderless (DWM-safe, prevents dwmcore
+// DirectFlip/MPO crashes on hybrid GPUs & indirect/virtual displays like Parsec VDD).
+int gfx_cfg_fullscreen(void) {
+    const char *v = cfg_value("DKB_FULLSCREEN");
+    if (!v || !strcmp(v, "0")) return 0;
+    if (!strcmp(v, "2") || !strcmp(v, "borderless")) return 2;
+    return 1;
+}
 
 void gfx_cfg_window_size(int *w, int *h) {
     int x = 0, y = 0;

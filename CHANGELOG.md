@@ -1,5 +1,19 @@
 ﻿# Changelog
 
+## SteelTemple SkywardTears 0.3.1 — Canonical Resolution & Automatic Temporal Upscaler Preset Standardization
+
+Focused graphics-scaling quality and UI polish release aligning *SkywardTears* with the canonical SteelTemple resolution and temporal upscaler preset pipeline across Windows, Linux, and Steam Deck.
+
+### Highlights
+
+- **Spatial & Native Modes Now Render at True `100%` of Target Resolution:** Fixed a bug where spatial scalers (`AMD FSR 1.0`, `NVIDIA NIS`, `MAKO`) accidentally downscaled the 3D scene to `67%` under default settings — spatial and `Off` modes now render at `100%` of `NS2_RESOLUTION` (`3840×2160` at 4K, `2560×1440` at 1440p, `1920×1080` at 1080p).
+- **Unified Automatic 6-Preset Temporal Upscaling (DLSS, FSR 4, FSR 3.1 & XeSS 2):**
+  - Unified all four temporal upscalers onto the single **`Quality preset` (`NS2_UPSCALER_PRESET`)** control with all 6 presets (`Native / DLAA 100%`, `Ultra Quality 77%`, `Quality 67%`, `Balanced 59%`, `Performance 50%`, `Ultra Performance 33%`), eliminating the `NS2_XESS_QUALITY` desync and adding `Ultra Quality (77%)` to both the F1 menu and **SkywardLauncher**.
+  - Temporal upscalers manage internal 3D render scale automatically from `Quality preset` with live `in × in → out × out` readouts in the F1 Graphics menu and zero duplicate/conflicting `3D render scale` rows.
+- **Consistent `Original` Output Display Reporting:** Fixed `res_display_size()` so `nn::oe` / `nn::vi` consistently report the Switch 2 canvas resolution when `resolution = original` instead of shifting with upscaler presets.
+
+---
+
 ## SteelTemple SkywardTears 0.3.0 — Direct `.nup` RomFS, Native Linux / Steam Deck AppImage, All-Vendor Graphics Stack, 100% Shader Prewarm `.pack` & OLED Flicker Fix
 
 Major rendering, cross-platform (**Windows 10/11 + Linux / Steam Deck `x86_64.AppImage`**), storage, shader-pipeline, and stability milestone delivering **direct in-place `.nup` RomFS loading (`TOTKRFS2`)** (zero ~18 GB disk duplication), **native Linux / Steam Deck Pure-Rust AppImage support** (Steam Runtime 3 Sniper glibc 2.31, FFmpeg H.264 cutscenes, and bundled AMD FSR 4.1.2 / 3.1.6 bridge), the **complete all-vendor graphics, frame-generation, and low-latency stack** (**NVIDIA DLSS 4/4.5 + DLSS-G `2×`–`6×` + Reflex**, **AMD FSR 4.1.2 ML / FSR 3.1.6 + AMD Native Vulkan FSR FG (`4.0/3.1`) + Anti-Lag 2**, **Intel XeSS + Intel XeSS-FG 3.0 (DX12 Interop) + Intel XeLL**, **Universal Compute Optical-Flow FG**, **AMD FSR 1.0**, **NVIDIA NIS**, **MAKO**, and **Experimental Pure-Vulkan Frame Warp** — off by default), **100.00% offline Switch 2 shader prewarming** into a single **`shader-cache.pack` (`TKSPACK1`)** file, long-session OOM render-target recovery, **OLED VRR movement brightness-flicker**, bow-zoom & DLSS 4.5 fixes, automatic **Vulkan 1.4 fast-path**, and **universal SSE4.2 (`x86-64-v2`) CPU support**.

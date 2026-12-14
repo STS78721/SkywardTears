@@ -3,12 +3,16 @@
 # Every key is optional; fresh installs start on safe, hardware-agnostic defaults.
 
 [display]
+# Display mode: 0 = Windowed, 1 = Fullscreen, 2 = Borderless (DWM-Safe)
 fullscreen = 0
+# Automatic DWM-safe layered borderless on virtual/indirect displays (ParsecVDA / IddCx): auto, 0, 1
+# dwm_safe_fullscreen = auto
 window_size = 1920x1080
 vk_present = fifo
 perf_overlay = off
 # Upscaler: fsr (AMD FSR 1.0 default), dlss, fsr4 (AMD FSR 4.1.2 ML), fsr3 (AMD FSR 3.1.6), xess (Intel XeSS 2), nis, mako, bilinear, off
 upscaler = fsr
+# Temporal upscaler quality preset (dlss, fsr4, fsr3, xess): native (100%), ultra_quality (77%), quality (67%), balanced (59%), performance (50%), ultra_performance (33%)
 upscaler_preset = quality
 sharpness = 80
 dlss_preset = auto
@@ -24,6 +28,7 @@ fg_mult = 2x
 
 [graphics]
 # Output canvas & HUD resolution (restart): original (1440p), 720, 900, 1080, 1440, 2160 (4K)
+# Temporal upscalers (dlss, fsr4, fsr3, xess) scale internal 3D automatically via upscaler_preset; spatial/off render at 100%.
 resolution = original
 # Shadow map resolution multiplier (restart, smart-capped per tier): 1, 2, 3, 4
 shadow_scale = 1

@@ -12,10 +12,10 @@
 [![Pure Rust](https://img.shields.io/badge/pipeline-Pure%20Rust%20%28Zero%20Python%20%C2%B7%20Zero%20.NET%29-DEA584?style=for-the-badge&logo=rust&logoColor=black)](#-pure-rust-pipeline)
 [![Vulkan](https://img.shields.io/badge/Vulkan-1.3%20%2F%201.4%20Auto-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](#-pure-rust-pipeline)
 [![Edition](https://img.shields.io/badge/Switch%202%20Edition-v1.4.3-38D9FF?style=for-the-badge&labelColor=0B1324)](#-quick-start)
-[![Release](https://img.shields.io/badge/release-0.3.0-F4CC60?style=for-the-badge&labelColor=0B1324)](https://github.com/STS78721/SkywardTears/releases/tag/0.3.0)
+[![Release](https://img.shields.io/badge/release-0.3.1-F4CC60?style=for-the-badge&labelColor=0B1324)](https://github.com/STS78721/SkywardTears/releases/tag/0.3.1)
 [![License](https://img.shields.io/badge/license-GPL--3.0%2B-blue?style=for-the-badge)](#-credits--licence)
 
-**[Quick start](#-quick-start)** · **[Pure-Rust Pipeline](#-pure-rust-pipeline)** · **[Highlights](#-highlights)** · **[Status](#-status-030)** · **[Changelog](CHANGELOG.md)** · **[Report an Issue](https://github.com/STS78721/SkywardTears/issues)**
+**[Quick start](#-quick-start)** · **[Pure-Rust Pipeline](#-pure-rust-pipeline)** · **[Highlights](#-highlights)** · **[Status](#-status-031)** · **[Changelog](CHANGELOG.md)** · **[Report an Issue](https://github.com/STS78721/SkywardTears/issues)**
 
 </div>
 
@@ -25,7 +25,7 @@
 > **No game files are included.** You need your own legally dumped copy of **The Legend of Zelda: Tears of the Kingdom — Nintendo Switch 2 Edition (`v1.4.3`, Title ID `0400F2C0115B6001`)** as either a `.nup` container or extracted `ExeFS` and `RomFS` folders. This repository contains only the recompiler, native runtime, launcher, and setup wizard.
 
 > [!NOTE]
-> **What's New in `0.3.0`:** Major storage, **native Linux & Steam Deck `x86_64.AppImage`**, all-vendor graphics/frame-generation, shader-pipeline, and stability milestone! Adds **direct in-place `.nup` RomFS loading (`TOTKRFS2`)** (zero ~18 GB disk duplication when installing from a `.nup`), **native Linux / Steam Deck Pure-Rust AppImage support** (Steam Runtime 3 Sniper glibc 2.31, FFmpeg H.264 cutscenes, and AMD FSR 4.1.2 / 3.1.6 bridge), the **complete all-vendor upscaling, frame generation, and low-latency stack** (**NVIDIA DLSS 4/4.5** + **DLSS-G `2×`–`6×`** + **Reflex**, **AMD FSR 4.1.2 ML / FSR 3.1.6** + **AMD Native Vulkan FSR FG (`4.0/3.1`)** + **Anti-Lag 2**, **Intel XeSS** + **Intel XeSS-FG 3.0 (DX12 Interop)** + **Intel XeLL**, **Universal Compute Optical-Flow FG**, **AMD FSR 1.0**, **NVIDIA NIS**, **MAKO**, and **Experimental Pure-Vulkan Frame Warp** — off by default), **100.00% Pure-Rust offline Switch 2 shader prewarming** (all `54,289` TotK shaders, including NVN2 `.sharcb` `agl` lighting/post-processing shaders) packed automatically into a **single `shader-cache/shader-cache.pack` (`TKSPACK1`)** archive (`219,598` loose files → `1` file, `70 ms` boot load), long-session render-target OOM recovery, permanent fixes for **OLED VRR movement brightness flicker** (near-plane-invariant DLSS camera-cut detection + GPU-timestamp-paced `8.33 ms` Optical-Flow FG scanout), **bow-zoom grey-fog corruption**, **DLSS 4.5 Transformer Gen 2 (`Preset M`) `64×64` black-tile flashes**, **red Inventory flash frames**, and **NVIDIA `nvoglv64` GPL `OpKill` & `IABS` driver crashes**, automatic **Vulkan 1.4 fast-path**, and **universal SSE4.2 (`x86-64-v2`) & auto-AVX2 (`x86-64-v3`) CPU support**. If you hit an edge case, please **[open a GitHub Issue](https://github.com/STS78721/SkywardTears/issues)** with your GPU model, driver version, settings, and `logs/totk.log`.
+> **What's New in `0.3.1`:** Standardizes internal 3D resolution and temporal upscaler scaling! **Spatial scalers (`AMD FSR 1.0`, `NIS`, `MAKO`) and `Off` now render at true `100%` of target resolution** (fixing accidental `67%` downscaling on default FSR 1.0), while **NVIDIA DLSS 4/4.5**, **AMD FSR 4.1.2 ML / FSR 3.1.6**, and **Intel XeSS 2** automatically scale internal 3D targets from a single unified 6-preset **`Quality preset`** (`Native / DLAA 100%`, `Ultra Quality 77%`, `Quality 67%`, `Balanced 59%`, `Performance 50%`, `Ultra Performance 33%`) — eliminating the XeSS preset desync and adding live `in → out` readouts in F1 → Graphics and `Ultra Quality (77%)` in **SkywardLauncher**. Builds on `0.3.0`'s direct in-place `.nup` RomFS (`TOTKRFS2`), native Linux / Steam Deck `x86_64.AppImage`, complete all-vendor upscaling/FG/low-latency stack, 100% offline `shader-cache.pack` (`54,289` shaders), OLED VRR flicker/bow-zoom/black-tile fixes, Vulkan 1.4 fast-path, and universal `x86-64-v2` runtime. If you hit an edge case, please **[open a GitHub Issue](https://github.com/STS78721/SkywardTears/issues)** with your GPU model, driver version, settings, and `logs/totk.log`.
 
 > [!TIP]
 > **Clean Zero-Config Defaults:** SteelTemple SkywardTears ships with zero developer `.ini` files or personal playtest settings. First launch starts safely at `1920x1080` Windowed, Switch 2 Original (`1440p`) output canvas, tear-free V-Sync (`vk_present = fifo`), AMD FSR 1.0 (`Quality`), `DLSS AI Model = auto`, Stock Shadows (`1x`), Frame Generation Off (`fg_mode = off`), Reflex / Anti-Lag 2 / XeLL Off, Frame Warp (Experimental) Off (`framewarp = 0`), `memory = auto` (`mirror` on discrete GPUs, `import` on iGPU/UMA), `60 FPS` pacing, async non-blocking pipeline compilation (`pipe_skip = fullscreen`), and automatic Windows language detection across all 15 supported languages. Adjust resolution up to native `4K (2160p)`, NVIDIA DLSS 4/4.5, AMD FSR 4.1.2 ML / FSR 3.1.6, Intel XeSS, NVIDIA NIS, MAKO, multi-vendor Frame Generation, low latency, shadows, and controls anytime inside **SkywardLauncher** or the in-game `F1` menu.
@@ -92,11 +92,11 @@ Choose **Original (`1440p`)**, **`1080p`**, **`1440p`**, or **native `4K (2160p)
 </tr>
 </table>
 
-## 📊 Status (`0.3.0`)
+## 📊 Status (`0.3.1`)
 
 | Area | State |
 |---|---|
-| Pure-Rust toolchain (`st-recomp`, `ns2_xlate`, `SkywardLauncher`, zero Python / `.NET`) | ✅ Shipped (`0.3.0`) |
+| Pure-Rust toolchain (`st-recomp`, `ns2_xlate`, `SkywardLauncher`, zero Python / `.NET`) | ✅ Shipped (`0.3.1`) |
 | 100.00% offline Switch 2 shader prewarm (`54,289` shaders) + single-file `shader-cache.pack` (`TKSPACK1`) | ✅ Working (`0` failures) |
 | Automatic Vulkan 1.4 fast-path (`maintenance5/6`, `indexTypeUint8`, safe `hostImageCopy` guard) | ✅ Working (`0` validation errors, auto-fallback to 1.3) |
 | Universal SSE4.2 (`x86-64-v2`) & Auto-AVX2 (`x86-64-v3`) CPU support | ✅ Working |
@@ -109,12 +109,12 @@ Choose **Original (`1440p`)**, **`1080p`**, **`1440p`**, or **native `4K (2160p)
 
 ## 🚀 Quick start
 
-**1. Install or Update SteelTemple SkywardTears (`0.3.0`)**
+**1. Install or Update SteelTemple SkywardTears (`0.3.1`)**
 
-Download **`0.3.0`** from the **[Releases page](https://github.com/STS78721/SkywardTears/releases/tag/0.3.0)**:
-- **Windows Setup Wizard (Recommended):** Run **`SteelTemple-SkywardTears-0.3.0-Full-Setup-Wizard.exe`** (no administrator rights required), or extract **`SteelTemple-SkywardTears-0.3.0-Portable-StandAlone.zip`**.
-- **Linux / Steam Deck:** Download **`SteelTemple-SkywardTears-0.3.0-x86_64.AppImage`**, mark executable (`chmod +x SteelTemple-SkywardTears-0.3.0-x86_64.AppImage`), and launch it directly in Desktop Mode or add it to Steam.
-- **Upgrading from `0.1.0` / `0.2.0`:** Open **SkywardLauncher** → **Check Updates** → **Update & Relink v0.3.0**, or extract **`SteelTemple-SkywardTears-0.3.0-Update.zip`** over your install — your saves, mods, dump, and `totk.ini` are preserved.
+Download **`0.3.1`** from the **[Releases page](https://github.com/STS78721/SkywardTears/releases/tag/0.3.1)**:
+- **Windows Setup Wizard (Recommended):** Run **`SteelTemple-SkywardTears-0.3.1-Full-Setup-Wizard.exe`** (no administrator rights required), or extract **`SteelTemple-SkywardTears-0.3.1-Portable-StandAlone.zip`**.
+- **Linux / Steam Deck:** Download **`SteelTemple-SkywardTears-0.3.1-x86_64.AppImage`**, mark executable (`chmod +x SteelTemple-SkywardTears-0.3.1-x86_64.AppImage`), and launch it directly in Desktop Mode or add it to Steam.
+- **Upgrading from `0.1.0`–`0.3.0`:** Open **SkywardLauncher** → **Check Updates** → **Update & Relink v0.3.1**, or extract **`SteelTemple-SkywardTears-0.3.1-Update.zip`** over your install — your saves, mods, dump, and `totk.ini` are preserved.
 
 **2. Set up & Prewarm Shaders from your Switch 2 Edition `v1.4.3` dump**
 
@@ -138,7 +138,7 @@ Press **F1** or **Esc** in-game, or configure before launch inside **SkywardLaun
 
 ## 🙏 Credits & licence
 
-Part of the SteelTemple recomp family alongside **[WildWinds](https://github.com/STS78721/WildWinds)**, **[MKW-THWOMP](https://github.com/STS78721/MKW-THWOMP)**, **[YATMB](https://github.com/STS78721/YATMB)**, **[MTF-ShadowRacket](https://github.com/STS78721/MTF-ShadowRacket)**, **[SlowSeparation](https://github.com/STS78721/SlowSeparation)**, **[OOT-MASTERSWORD](https://github.com/STS78721/OOT-MASTERSWORD)**, **[dkb-BANANAS](https://github.com/STS78721/dkb-BANANAS)**, **[ORBIT](https://github.com/STS78721/ORBIT)**, **[SUNHOUND](https://github.com/STS78721/SUNHOUND)**, **[SMBWONDERBLOOM](https://github.com/STS78721/SMBWONDERBLOOM)**, **[BYEGUIDE](https://github.com/STS78721/BYEGUIDE)**, **[SteelTempleSanctum](https://github.com/STS78721/SteelTempleSanctum)**, and **[totk-pc-recomp-SteelTempleBuild](https://github.com/STS78721/totk-pc-recomp-SteelTempleBuild)**. Built on **SteelTemple-RS** (`st-recomp`, `st-sm86-spirv`, `st-launcher`), **Universal NS2 to PC**, **Eglantine** (Ampere SM86 shader lowering), **Ryujinx**, **SDL3**, **Dear ImGui**, **Vulkan Memory Allocator (VMA)**, **NVIDIA Streamline SDK**, **AMD FidelityFX SDK 2.4.0** (FSR 4 / 3.1 / FSR-FG & `ffx-vk-linux`), **Intel XeSS SDK** (XeSS / XeSS-FG / XeLL), **MAKO Spatial Scaler**, **FFmpeg (LGPL)**, **libopus**, **libvpx**, **dav1d**, and **zstd**.
+Part of the SteelTemple recomp family alongside **[WildWinds](https://github.com/STS78721/WildWinds)**, **[MKW-THWOMP](https://github.com/STS78721/MKW-THWOMP)**, **[YATMB](https://github.com/STS78721/YATMB)**, **[MTF-ShadowRacket](https://github.com/STS78721/MTF-ShadowRacket)**, **[SlowSeparation](https://github.com/STS78721/SlowSeparation)**, **[OOT-MASTERSWORD](https://github.com/STS78721/OOT-MASTERSWORD)**, **[dkb-BANANAS](https://github.com/STS78721/dkb-BANANAS)**, **[ORBIT](https://github.com/STS78721/ORBIT)**, **[SUNHOUND](https://github.com/STS78721/SUNHOUND)**, **[SMBWONDERBLOOM](https://github.com/STS78721/SMBWONDERBLOOM)**, **[BYEGUIDE](https://github.com/STS78721/BYEGUIDE)**, **[SteelTempleSanctum](https://github.com/STS78721/SteelTempleSanctum)**, and **[totk-pc-recomp-SteelTempleBuild](https://github.com/STS78721/totk-pc-recomp-SteelTempleBuild)**. Built on **SteelTemple-RS** (`st-recomp`, `st-sm86-spirv`, `st-launcher`), **Universal NS2 to PC**, **Eglantine**, **Ryujinx**, **SDL3**, **Dear ImGui**, **Vulkan Memory Allocator (VMA)**, **NVIDIA Streamline / NGX DLSS**, **AMD FidelityFX SDK 2.4.0** (FSR 4 / 3.1 / FSR-FG & `ffx-vk-linux`), **Intel XeSS SDK 3.0.2** (XeSS / XeSS-FG / XeLL), **MAKO Spatial Scaler**, **libopus**, **libvpx**, **dav1d**, **FFmpeg (LGPL)**, and **zstd**.
 
 Licensed under the **GNU GPL v3 or later** (see [`LICENSE`](LICENSE)); permissive and third-party notices are preserved in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 

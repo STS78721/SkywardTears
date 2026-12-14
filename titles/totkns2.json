@@ -3,7 +3,7 @@
   "short_name": "totk",
   "display_name": "SkywardTears",
   "subtitle": "Tears of the Kingdom — Switch 2 Edition  ·  Pure-Rust Native PC Recompilation",
-  "port_version": "0.3.0",
+  "port_version": "0.3.1",
   "display_version": "1.4.3",
   "exe_name": "totk.exe",
   "ini_name": "totk.ini",
